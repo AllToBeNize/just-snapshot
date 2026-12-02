@@ -66,6 +66,7 @@ pub(super) unsafe fn hover(window: HWND, point: POINT) {
             .copied()
             .find(|target| contains(target.rect, screen_point));
         let previous = selection.rect;
+        let drawn = selection.shown_rect();
         let id = target.map(|target| target.id);
         if id != selection.target {
             selection.visual_probe = None;
@@ -89,10 +90,10 @@ pub(super) unsafe fn hover(window: HWND, point: POINT) {
                 point: screen_point,
             });
         }
-        Some((previous, selection.rect, selection.canvas))
+        Some((drawn, previous))
     });
-    if let Some((old, new, canvas)) = change {
-        invalidate_change(window, old, new, canvas);
+    if let Some((drawn, previous)) = change {
+        glide_from(window, drawn, previous);
     }
 }
 
@@ -139,6 +140,7 @@ pub(super) unsafe fn refine_target(window: HWND) {
             _ => return None,
         };
         let previous = selection.rect;
+        let drawn = selection.shown_rect();
         let bounds = overlay_rect(found.request.window.rect, desktop)?;
         let semantic = overlay_rect(rect, desktop)?;
         let visual = visual_region(selection, bounds, point);
@@ -151,10 +153,10 @@ pub(super) unsafe fn refine_target(window: HWND) {
                     && rect_area(*visual) * 5 < rect_area(semantic) * 4)
             })
             .unwrap_or(semantic);
-        Some((previous, selection.rect, selection.canvas))
+        Some((drawn, previous))
     });
-    if let Some((old, new, canvas)) = change {
-        invalidate_change(window, old, new, canvas);
+    if let Some((drawn, previous)) = change {
+        glide_from(window, drawn, previous);
     }
 }
 

@@ -84,13 +84,24 @@ unsafe fn composed() -> Option<(io::Result<Image>, RECT)> {
     })
 }
 
+/// The window under the middle of the capture, to ask for its text. Not for
+/// a restored capture: the screen under it has changed since.
+fn element_source(screen: RECT) -> Option<crate::element_text::Source> {
+    let middle = POINT { x: (screen.left + screen.right) / 2, y: (screen.top + screen.bottom) / 2 };
+    SESSION.with_borrow(|session| {
+        let window = session.as_ref()?.targets.iter().find(|target| contains(target.rect, middle))?;
+        Some(crate::element_text::Source { window: window.id, screen })
+    })
+}
+
 pub(super) unsafe fn output(window: HWND, action: Action) {
     let Some((image, screen)) = composed() else { return };
+    let element = element_source(screen);
     let target = match action {
         Action::Save => output::Target::Save,
         Action::Pin => output::Target::Pin(screen),
-        Action::ExtractText => output::Target::TextPin(screen),
-        Action::Translate => output::Target::TranslatePin(screen),
+        Action::ExtractText => output::Target::TextPin(screen, element),
+        Action::Translate => output::Target::TranslatePin(screen, element),
         _ => output::Target::Copy,
     };
     let result = image
