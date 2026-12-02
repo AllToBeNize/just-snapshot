@@ -99,7 +99,7 @@ pub(super) unsafe fn output(window: HWND, action: Action) {
     let element = element_source(screen);
     let target = match action {
         Action::Save => output::Target::Save,
-        Action::Pin => output::Target::Pin(screen),
+        Action::Pin => output::Target::Pin(screen, element),
         Action::ExtractText => output::Target::TextPin(screen, element),
         Action::Translate => output::Target::TranslatePin(screen, element),
         _ => output::Target::Copy,
