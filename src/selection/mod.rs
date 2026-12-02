@@ -4,6 +4,7 @@ use std::{
     io,
     mem::size_of,
     ptr::{null, null_mut},
+    time::{Duration, Instant},
 };
 use windows_sys::{
     core::w,
@@ -21,7 +22,7 @@ use windows_sys::{
             Input::KeyboardAndMouse::{
                 GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, MOD_ALT, MOD_CONTROL, MOD_SHIFT,
                 TME_LEAVE, TRACKMOUSEEVENT, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_LEFT,
-                VK_RETURN, VK_RIGHT, VK_UP,
+                VK_RETURN, VK_RIGHT, VK_SPACE, VK_UP,
             },
             Shell::{DefSubclassProc, SetWindowSubclass},
             WindowsAndMessaging::*,
@@ -55,6 +56,7 @@ mod chrome;
 mod export;
 mod layers;
 mod marks;
+mod motion;
 mod paint;
 mod pick;
 mod pointer;
@@ -75,6 +77,7 @@ use chrome::*;
 use export::*;
 use layers::*;
 use marks::*;
+use motion::*;
 use paint::*;
 use pick::*;
 use pointer::*;
@@ -210,6 +213,11 @@ struct Selection {
     editor: Option<Editor>,
     brush_cursor: Option<Cursor>,
     mosaic_cursor: Option<(i32, Cursor)>,
+    /// Automatic snapping on its way to `rect`, and the frame last drawn.
+    glide: Option<Glide>,
+    last_shown: Option<RECT>,
+    /// The toolbar and its bars, faded out while the hide key is held.
+    chrome: Chrome,
 }
 
 thread_local! {
@@ -617,6 +625,9 @@ unsafe fn open_selection(instance: HINSTANCE, start: Start) -> io::Result<()> {
         editor: None,
         brush_cursor: None,
         mosaic_cursor: None,
+        glide: None,
+        last_shown: None,
+        chrome: Chrome::default(),
     }));
     if restored.is_some() {
         refresh_toolbar(window);
@@ -678,13 +689,20 @@ unsafe extern "system" fn window_proc(
 }
 
 unsafe fn handle_message(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let acts_on_selection = matches!(message, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONUP)
+        || (matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN) && wparam as u32 != HIDE_KEY);
+    if acts_on_selection {
+        settle_glide(window);
+    }
     match message {
         WM_PAINT => paint(window),
         WM_ERASEBKGND => return 1,
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
             let point = mouse_point(lparam);
+            let bars_shown = SESSION.with_borrow(|session| session.as_ref().is_some_and(|s| !s.chrome.hidden));
             if let Some(bar) = SESSION
                 .with_borrow(|session| session.as_ref()?.panel_bar)
+                .filter(|_| bars_shown)
                 .filter(|bar| contains(bar.bounds, point))
             {
                 if let Some(choice) = bar.hit(point) {
@@ -694,6 +712,7 @@ unsafe fn handle_message(window: HWND, message: u32, wparam: WPARAM, lparam: LPA
             }
             if let Some(options) = SESSION
                 .with_borrow(|session| session.as_ref()?.options)
+                .filter(|_| bars_shown)
                 .filter(|options| contains(options.bounds, point))
             {
                 if let Some(choice) = options.hit(point) {
@@ -701,7 +720,7 @@ unsafe fn handle_message(window: HWND, message: u32, wparam: WPARAM, lparam: LPA
                 }
                 return 0;
             }
-            let toolbar = SESSION.with_borrow(|session| session.as_ref()?.toolbar);
+            let toolbar = SESSION.with_borrow(|session| session.as_ref()?.toolbar).filter(|_| bars_shown);
             if let Some(toolbar) = toolbar.filter(|toolbar| contains(toolbar.bounds, point)) {
                 if let Some(action) = toolbar.hit(point) {
                     command(window, action);
@@ -833,6 +852,7 @@ unsafe fn handle_message(window: HWND, message: u32, wparam: WPARAM, lparam: LPA
         WM_COMMAND if (wparam >> 16) as u32 == EN_CHANGE => {
             invalidate_text_input(window, lparam as HWND);
         }
+        WM_TIMER if wparam == MOTION_TIMER => tick(window),
         WM_TIMER if wparam == TEXT_CARET_TIMER => {
             if let Some(bounds) = SESSION.with_borrow_mut(|session| {
                 let editor = session.as_mut()?.editor.as_mut()?;
@@ -919,7 +939,9 @@ unsafe fn handle_message(window: HWND, message: u32, wparam: WPARAM, lparam: LPA
         WM_KEYDOWN | WM_SYSKEYDOWN => {
             let key = wparam as u32;
             let modifiers = hotkey::modifiers();
-            if key == u32::from(VK_ESCAPE) && modifiers == 0 {
+            if key == HIDE_KEY && modifiers == 0 {
+                hide_chrome(window, true);
+            } else if key == u32::from(VK_ESCAPE) && modifiers == 0 {
                 // A selected shape is let go first; the next Esc leaves.
                 if !clear_picks(window) && !deselect_mark(window) {
                     DestroyWindow(window);
@@ -958,6 +980,9 @@ unsafe fn handle_message(window: HWND, message: u32, wparam: WPARAM, lparam: LPA
                 return DefWindowProcW(window, message, wparam, lparam);
             }
         }
+        WM_KEYUP if wparam as u32 == HIDE_KEY => hide_chrome(window, false),
+        // The key-up goes elsewhere when focus leaves mid-hold.
+        WM_KILLFOCUS => hide_chrome(window, false),
         WM_DISPLAYCHANGE | WM_DPICHANGED | WM_CLOSE => {
             DestroyWindow(window);
         }

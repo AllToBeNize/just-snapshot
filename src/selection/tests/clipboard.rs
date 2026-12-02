@@ -83,6 +83,9 @@ pub(super) unsafe fn session(instance: HINSTANCE) -> HWND {
         editor: None,
         brush_cursor: None,
         mosaic_cursor: None,
+        glide: None,
+        last_shown: None,
+        chrome: Default::default(),
     }));
     refresh_toolbar(window);
     window

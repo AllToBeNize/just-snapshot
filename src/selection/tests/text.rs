@@ -80,6 +80,9 @@ fn new_text_can_be_resized_before_typing_and_reopened_after_moving() {
             editor: None,
             brush_cursor: None,
             mosaic_cursor: None,
+            glide: None,
+            last_shown: None,
+            chrome: Default::default(),
         }));
         refresh_toolbar(window);
         let mouse = |message, x: i32, y: i32| {

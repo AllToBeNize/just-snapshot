@@ -97,20 +97,21 @@ pub(super) unsafe fn step_layer_at(window: HWND, point: POINT, larger: bool) -> 
                 .map_or(0, |(index, _)| index);
             selection.layer = Some(LayerPick { anchor: point, rects, index });
         }
+        let drawn = selection.shown_rect();
         let pick = selection.layer.as_mut()?;
         pick.index = if larger { (pick.index + 1).min(pick.rects.len() - 1) } else { pick.index.saturating_sub(1) };
         let previous = selection.rect;
         selection.rect = pick.rects[pick.index];
-        Some((previous, selection.rect, selection.canvas))
+        Some((drawn, previous, ()))
     });
-    let Some((old, new, canvas)) = change else {
+    let Some((drawn, previous, _)) = change else {
         return false;
     };
-    invalidate_change(window, old, new, canvas);
+    glide_from(window, drawn, previous);
     // The badge shows the layer number even when the rectangle stays.
     let badge = SESSION.with_borrow(|session| {
         let selection = session.as_ref()?;
-        size_badge(new, selection.desktop.bounds, selection.canvas)
+        size_badge(selection.shown_rect(), selection.desktop.bounds, selection.canvas)
     });
     if let Some(badge) = badge {
         invalidate(window, &badge, 0);

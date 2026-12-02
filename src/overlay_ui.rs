@@ -135,6 +135,7 @@ impl HintMode {
                     (Mouse(Icon::MouseLeft), w!("单击尺寸输入宽高")),
                     (Key("C"), w!("复制鼠标处颜色")),
                     (HintInput::Bound(Binding::ShowPointer), w!("显示 / 隐藏指针")),
+                    (Key("按住 Space"), w!("临时隐藏工具栏")),
                     (Mouse(Icon::MouseRight), w!("返回自动框选")),
                     (Key("Esc"), w!("退出截图")),
                 ],

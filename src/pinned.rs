@@ -1,7 +1,7 @@
 use crate::{
     capture::{Image, Surface},
     hotkey::DEFAULT_OPACITY_STEP,
-    codes, ocr,
+    codes, element_text, ocr,
     gdiplus::Graphics,
     icons::{self, Icon},
     output::copy_text,
@@ -112,6 +112,7 @@ const MENU_HIDE: usize = 8;
 const MENU_DESELECT: usize = 9;
 const MENU_EXTRACT: usize = 10;
 const MENU_TRANSLATE: usize = 11;
+const MENU_RECOGNIZE: usize = 12;
 /// "Move to group N" items start here.
 const MENU_GROUP: usize = 100;
 /// The image search engines, past any group number.
@@ -168,6 +169,10 @@ struct Pin {
     popup: HWND,
     /// Kept for recognizing again after a failure.
     source: Option<Image>,
+    /// The program the picture came from, asked for its text before recognizing.
+    element: Option<element_text::Source>,
+    /// The text came from that program, not from recognition.
+    read_from_element: bool,
     /// Whether the current text drag has moved past its first word.
     dragged: bool,
     scale: f32,
@@ -332,7 +337,7 @@ pub unsafe fn register(instance: HINSTANCE) -> io::Result<()> {
 
 /// Pins `image` at `bounds`. Text and translate pins recognize the text in
 /// the background; translate pins then show the translation in a popup beside it.
-pub unsafe fn open(image: Image, bounds: RECT, mode: Mode) -> io::Result<()> {
+pub unsafe fn open(image: Image, bounds: RECT, mode: Mode, element: Option<element_text::Source>) -> io::Result<()> {
     let source = (mode != Mode::Plain).then(|| image.clone());
     let (surface, width, height) = image.into_surface()?;
     let window = CreateWindowExW(
@@ -368,6 +373,8 @@ pub unsafe fn open(image: Image, bounds: RECT, mode: Mode) -> io::Result<()> {
         translate: (mode == Mode::Translate).then(TranslatePane::new),
         popup: null_mut(),
         source,
+        element,
+        read_from_element: false,
         dragged: false,
         scale,
         fonts: Fonts::new(scale),
@@ -483,7 +490,7 @@ pub unsafe fn restore_closed(index: usize) -> Result<(), String> {
         bottom: closed.window.top + GLOW + closed.height,
     };
     let previous_group = CURRENT_GROUP.replace(closed.group);
-    let opened = open(image, image_bounds, closed.mode);
+    let opened = open(image, image_bounds, closed.mode, None);
     CURRENT_GROUP.set(previous_group);
     opened.map_err(|error| error.to_string())?;
     // `open` selects the new pin; find it and put back how it looked.
@@ -727,6 +734,10 @@ unsafe fn context_menu(window: HWND, pin: &mut Pin) {
     let done = |on: bool| if on { MF_CHECKED | MF_GRAYED } else { 0 };
     AppendMenuW(menu, MF_STRING | done(pin.text.is_some()), MENU_EXTRACT, w!("提取文字"));
     AppendMenuW(menu, MF_STRING | done(pin.translate.is_some()), MENU_TRANSLATE, w!("翻译"));
+    if pin.read_from_element {
+        // Text only drawn as pixels (images, canvases) is not in what the program gave.
+        AppendMenuW(menu, MF_STRING, MENU_RECOGNIZE, w!("用 OCR 重新识别"));
+    }
     // A settings file that cannot be read still leaves the way to fix it.
     let engines = crate::image_search::load().unwrap_or_default();
     let search_menu = CreatePopupMenu();
@@ -772,6 +783,11 @@ unsafe fn context_menu(window: HWND, pin: &mut Pin) {
         MENU_SAVE => save_image(window, pin),
         MENU_EXTRACT => extract_text(window, pin),
         MENU_TRANSLATE => translate_pin(window, pin),
+        MENU_RECOGNIZE => {
+            pin.element = None;
+            pin.read_from_element = false;
+            start_recognition(window, pin);
+        }
         MENU_ABOVE => {
             let above = !pin.above;
             for (other, other_pin) in &targets {
@@ -956,10 +972,18 @@ unsafe fn start_recognition(window: HWND, pin: &mut Pin) {
     invalidate(window);
     refresh_popup(window, pin);
     let target = window as isize;
+    let element = pin.element;
     std::thread::spawn(move || {
-        let recognized: Recognized = ocr::recognize(&source).map(|lines| (lines, codes::detect(&source)));
+        // The program's own text first; recognition when it offers none.
+        let read = element.and_then(element_text::read);
+        let from_element = read.is_some();
+        let lines = match read {
+            Some(lines) => Ok(lines),
+            None => ocr::recognize(&source),
+        };
+        let recognized: Recognized = lines.map(|lines| (lines, codes::detect(&source)));
         let result = Box::into_raw(Box::new(recognized));
-        if PostMessageW(target as HWND, OCR_DONE, 0, result as LPARAM) == 0 {
+        if PostMessageW(target as HWND, OCR_DONE, usize::from(from_element), result as LPARAM) == 0 {
             // The pin was closed before recognition finished.
             drop(Box::from_raw(result));
         }
@@ -1485,9 +1509,13 @@ unsafe extern "system" fn pin_proc(
         OCR_DONE if !pin.is_null() => {
             let result = *Box::from_raw(lparam as *mut Recognized);
             let translating = (*pin).translate.is_some();
+            (*pin).read_from_element = wparam != 0 && result.is_ok();
             match result {
                 Ok((lines, codes)) => {
-                    let message = recognized_message(lines.len(), &codes);
+                    let mut message = recognized_message(lines.len(), &codes);
+                    if wparam != 0 {
+                        message = message.replacen("识别到", "从程序读到", 1);
+                    }
                     if let Some(text) = &mut (*pin).text {
                         text.status = Status::Ready(lines);
                         text.codes = codes;
@@ -1935,9 +1963,9 @@ mod tests {
             HIDDEN_GROUPS.set(Vec::new());
             CURRENT_GROUP.set(1);
             let image = || Image { width: 40, height: 30, pixels: vec![128; 40 * 30 * 4] };
-            open(image(), RECT { left: 10, top: 10, right: 50, bottom: 40 }, Mode::Plain).unwrap();
+            open(image(), RECT { left: 10, top: 10, right: 50, bottom: 40 }, Mode::Plain, None).unwrap();
             CURRENT_GROUP.set(2);
-            open(image(), RECT { left: 80, top: 10, right: 120, bottom: 40 }, Mode::Plain).unwrap();
+            open(image(), RECT { left: 80, top: 10, right: 120, bottom: 40 }, Mode::Plain, None).unwrap();
             // The style bit: an SSH session's desktop counts as invisible itself.
             let shown = |window: HWND| i32::from(GetWindowLongW(window, GWL_STYLE) as u32 & WS_VISIBLE != 0);
             let all = pins();
@@ -1956,7 +1984,7 @@ mod tests {
             assert!(shown(window_of(1)) != 0 && shown(window_of(2)) != 0);
             // A new pin in a hidden group shows that group again.
             toggle_group(2);
-            open(image(), RECT { left: 150, top: 10, right: 190, bottom: 40 }, Mode::Plain).unwrap();
+            open(image(), RECT { left: 150, top: 10, right: 190, bottom: 40 }, Mode::Plain, None).unwrap();
             assert!(shown(window_of(2)) != 0);
 
             let (window, pin) = all[0];
@@ -2062,9 +2090,9 @@ mod tests {
             let folder = std::env::temp_dir().join("snapshot-preview");
             std::fs::create_dir_all(&folder).unwrap();
             let image = || Image { width: 220, height: 120, pixels: [235, 225, 215, 0].repeat(220 * 120) };
-            open(image(), RECT { left: 40, top: 40, right: 260, bottom: 160 }, Mode::Plain).unwrap();
-            open(image(), RECT { left: 300, top: 40, right: 520, bottom: 160 }, Mode::Plain).unwrap();
-            open(image(), RECT { left: 560, top: 40, right: 780, bottom: 160 }, Mode::Plain).unwrap();
+            open(image(), RECT { left: 40, top: 40, right: 260, bottom: 160 }, Mode::Plain, None).unwrap();
+            open(image(), RECT { left: 300, top: 40, right: 520, bottom: 160 }, Mode::Plain, None).unwrap();
+            open(image(), RECT { left: 560, top: 40, right: 780, bottom: 160 }, Mode::Plain, None).unwrap();
             let all = pins();
             let (first, first_pin) = all[0];
             (*first_pin).above = true;
@@ -2115,7 +2143,7 @@ mod tests {
             let _ = register(GetModuleHandleW(null()));
             let image = codes::tests::render(300, 300, &[(rxing::BarcodeFormat::QR_CODE, "https://example.com/扫码", 40, 40, 6)]);
             let bounds = RECT { left: 60, top: 60, right: 360, bottom: 360 };
-            open(image, bounds, Mode::Text).unwrap();
+            open(image, bounds, Mode::Text, None).unwrap();
             let window = FindWindowW(CLASS, null());
             let pin = GetWindowLongPtrW(window, GWLP_USERDATA) as *mut Pin;
             let start = std::time::Instant::now();
@@ -2164,7 +2192,7 @@ mod tests {
             let _ = register(GetModuleHandleW(null()));
             let image = crate::ocr::tests::sample("识别文字 Snapshot 保存到 C:\\Users\\eric\\Pictures", 18, true);
             let bounds = RECT { left: 100, top: 100, right: 100 + image.width, bottom: 100 + image.height };
-            open(image, bounds, Mode::Text).unwrap();
+            open(image, bounds, Mode::Text, None).unwrap();
             let window = FindWindowW(CLASS, null());
             assert!(!window.is_null());
             let pin = GetWindowLongPtrW(window, GWLP_USERDATA) as *mut Pin;
@@ -2211,7 +2239,7 @@ mod tests {
             let _ = register(GetModuleHandleW(null()));
             let image = crate::ocr::tests::sample("Save the file to your desktop", 18, true);
             let bounds = RECT { left: 20, top: 150, right: 20 + image.width, bottom: 150 + image.height };
-            open(image, bounds, Mode::Translate).unwrap();
+            open(image, bounds, Mode::Translate, None).unwrap();
             let window = FindWindowW(CLASS, null());
             let pin = GetWindowLongPtrW(window, GWLP_USERDATA) as *mut Pin;
             let popup = (*pin).popup;
