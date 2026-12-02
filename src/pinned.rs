@@ -2,7 +2,6 @@ use crate::{
     capture::{Image, Surface},
     hotkey::DEFAULT_OPACITY_STEP,
     codes, element_text, ocr,
-    gdiplus::Graphics,
     icons::{self, Icon},
     output::copy_text,
     pin_text::{Status, TextLayer, View},
@@ -48,6 +47,10 @@ const POPUP_CLASS: *const u16 = w!("Snapshot.Translation");
 const POPUP_GAP: i32 = 8;
 /// Room around the image for its shadow and rings.
 const GLOW: i32 = 8;
+/// The pushpin's size, 96-DPI pixels; it sits above the image's top-right
+/// corner, in see-through room the window keeps above the glow.
+const PUSHPIN: i32 = 20;
+const PUSHPIN_GAP: i32 = 3;
 /// The red mixed into the hover ring (COLORREF, 0x00BBGGRR): Snipaste's soft red.
 const HOVER_RED: u32 = 0x006f_6ff2;
 const BADGE_TIMER: usize = 1;
@@ -65,6 +68,9 @@ const TRANSLATE_DONE: u32 = WM_APP + 2;
 const RETRANSLATE: u32 = WM_APP + 3;
 /// Posted by the image search thread; `lparam` owns a `Box<image_search::Outcome>`.
 const SEARCH_DONE: u32 = WM_APP + 4;
+/// A plain pin's text read from the program it came from; `lparam` owns a
+/// `Box<Option<Vec<ocr::Line>>>`.
+const ELEMENT_DONE: u32 = WM_APP + 5;
 const SHIMMER_TIMER: usize = 3;
 const SHIMMER_FRAME_MS: u32 = 33;
 const WHEEL_SCROLL: i32 = 48;
@@ -91,6 +97,8 @@ struct Closed {
     picture: std::thread::JoinHandle<Result<Vec<u8>, String>>,
     /// The window's bounds, glow included.
     window: RECT,
+    /// The see-through room above the glow (the pushpin's).
+    room: i32,
     width: i32,
     height: i32,
     zoom: f64,
@@ -188,8 +196,11 @@ struct Pin {
     hidden: bool,
     /// When and where the last double-click was, so a third click selects the line.
     double_click: Option<(u32, POINT)>,
-    /// The pointer is over the pin; the raised pushpin shows.
+    /// The pointer is over the pin.
     hovering: bool,
+    /// The pointer is near the top-right corner, where the pushpin shows;
+    /// elsewhere it would cover what is pinned.
+    near_pushpin: bool,
     note: String,
     /// The image with the translation drawn over the original lines.
     translated: Option<Surface>,
@@ -208,20 +219,26 @@ impl Pin {
         (size(self.width), size(self.height))
     }
 
-    /// The whole window: the image and the glow.
+    /// The whole window: the image, the glow, and the room above for the pushpin.
     fn window_size(&self) -> (i32, i32) {
         let (width, height) = self.display_size();
-        (width + GLOW * 2, height + GLOW * 2)
+        (width + GLOW * 2, height + GLOW * 2 + self.room())
+    }
+
+    /// See-through room above the glow, where the pushpin goes.
+    fn room(&self) -> i32 {
+        pushpin_room(self.scale)
     }
 
     /// The image area inside the glow, in client pixels.
     fn image_rect(&self) -> RECT {
         let (width, height) = self.display_size();
+        let top = GLOW + self.room();
         RECT {
             left: GLOW,
-            top: GLOW,
+            top,
             right: GLOW + width,
-            bottom: GLOW + height,
+            bottom: top + height,
         }
     }
 
@@ -283,29 +300,36 @@ impl Pin {
         button.is_some_and(|button| contains(button, point))
     }
 
-    /// The pushpin in the top-right corner: always there while kept above
-    /// the other pins (pressed down), on hover otherwise (raised).
+    /// The pushpin in the top-right corner, shown (and clickable) while the
+    /// pointer is near that corner: pressed down when kept above the other
+    /// pins, raised otherwise.
     fn pushpin(&self) -> Option<RECT> {
-        if !self.above && !self.hovering {
+        if !self.hovering {
             return None;
         }
+        self.pushpin_place()
+    }
+
+    /// Where the pushpin goes, whether it shows or not: above the image,
+    /// flush with its right edge, so it never covers the picture.
+    fn pushpin_place(&self) -> Option<RECT> {
         let image = self.image_rect();
-        let size = self.s(24);
-        let margin = self.s(5);
-        let rect = RECT { left: image.right - margin - size, top: image.top + margin, right: image.right - margin, bottom: image.top + margin + size };
-        (rect.left >= image.left + margin && rect.bottom <= image.bottom - margin).then_some(rect)
+        let size = self.s(PUSHPIN);
+        let bottom = image.top - self.s(PUSHPIN_GAP);
+        let rect = RECT { left: image.right - size, top: bottom - size, right: image.right, bottom };
+        (rect.left >= image.left && rect.top >= 0).then_some(rect)
+    }
+
+    /// The corner the pointer brings the pushpin out in: the image's top
+    /// right and the pushpin above it.
+    fn near_corner(&self, point: POINT) -> bool {
+        let image = self.image_rect();
+        let reach = self.s(48);
+        point.x >= image.right - reach && point.x < image.right + GLOW && point.y >= 0 && point.y < image.top + reach
     }
 
     fn over_pushpin(&self, point: POINT) -> bool {
         self.pushpin().is_some_and(|rect| contains(rect, point))
-    }
-
-    unsafe fn over_button(&self, window: HWND, point: POINT) -> bool {
-        let Some(text) = &self.text else { return false };
-        let dc = GetDC(window);
-        let button = text.button(self.view(window), self.image_rect(), &self.fonts, dc);
-        ReleaseDC(window, dc);
-        button.is_some_and(|button| contains(button, point))
     }
 }
 
@@ -346,9 +370,9 @@ pub unsafe fn open(image: Image, bounds: RECT, mode: Mode, element: Option<eleme
         w!("just-snapshot 贴图"),
         WS_POPUP,
         bounds.left - GLOW,
-        bounds.top - GLOW,
+        bounds.top - GLOW - pushpin_room(1.0),
         width + GLOW * 2,
-        height + GLOW * 2,
+        height + GLOW * 2 + pushpin_room(1.0),
         null_mut(),
         null_mut(),
         GetModuleHandleW(null()),
@@ -361,6 +385,9 @@ pub unsafe fn open(image: Image, bounds: RECT, mode: Mode, element: Option<eleme
         0 => 1.0,
         dpi => dpi as f32 / 96.0,
     };
+    // The room above grows with the screen's scale, known only now; the window is not shown yet.
+    let room = pushpin_room(scale);
+    SetWindowPos(window, null_mut(), bounds.left - GLOW, bounds.top - GLOW - room, width + GLOW * 2, height + GLOW * 2 + room, SWP_NOZORDER | SWP_NOACTIVATE);
     let pin = Box::new(Pin {
         surface,
         width,
@@ -384,6 +411,7 @@ pub unsafe fn open(image: Image, bounds: RECT, mode: Mode, element: Option<eleme
         hidden: false,
         double_click: None,
         hovering: false,
+        near_pushpin: false,
         note: String::new(),
         translated: None,
         show_original: false,
@@ -411,6 +439,8 @@ pub unsafe fn open(image: Image, bounds: RECT, mode: Mode, element: Option<eleme
     }
     if recognize {
         start_recognition(window, &mut *pin);
+    } else if let Some(element) = element {
+        read_element_text(window, element);
     }
     // A new pin starts on top and selected; pins kept above the others go back over it.
     select_only(window);
@@ -440,6 +470,7 @@ unsafe fn remember_closed(window: HWND, pin: &Pin) {
     let closed = Closed {
         picture,
         window: bounds,
+        room: pin.room(),
         width: pin.width,
         height: pin.height,
         zoom: pin.zoom,
@@ -483,11 +514,13 @@ pub unsafe fn restore_closed(index: usize) -> Result<(), String> {
     for pixel in image.pixels.chunks_exact_mut(4) {
         pixel[3] = 0;
     }
+    // Below the pushpin's room and the glow.
+    let top = closed.window.top + closed.room + GLOW;
     let image_bounds = RECT {
         left: closed.window.left + GLOW,
-        top: closed.window.top + GLOW,
+        top,
         right: closed.window.left + GLOW + closed.width,
-        bottom: closed.window.top + GLOW + closed.height,
+        bottom: top + closed.height,
     };
     let previous_group = CURRENT_GROUP.replace(closed.group);
     let opened = open(image, image_bounds, closed.mode, None);
@@ -915,7 +948,8 @@ unsafe fn place_popup(window: HWND, pin: &Pin) {
     if left < work.left {
         left = (work.right - width).max(work.left);
     }
-    let top = bounds.top.min(work.bottom - height).max(work.top);
+    // Level with the image, not the pushpin's room above it.
+    let top = (bounds.top + pin.room()).min(work.bottom - height).max(work.top);
     SetWindowPos(pin.popup, null_mut(), left, top, width, height, SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
@@ -958,6 +992,19 @@ unsafe fn translate_pin(window: HWND, pin: &mut Pin) {
         // Still recognizing: OCR_DONE starts the translation.
         Some(Status::Recognizing) => {}
     }
+}
+
+/// A plain pin takes its text from the program when the program offers it,
+/// so it selects like a text pin; with none it stays a picture (no
+/// recognition runs behind it).
+unsafe fn read_element_text(window: HWND, element: element_text::Source) {
+    let target = window as isize;
+    std::thread::spawn(move || {
+        let result = Box::into_raw(Box::new(element_text::read(element)));
+        if PostMessageW(target as HWND, ELEMENT_DONE, 0, result as LPARAM) == 0 {
+            drop(Box::from_raw(result));
+        }
+    });
 }
 
 unsafe fn start_recognition(window: HWND, pin: &mut Pin) {
@@ -1153,16 +1200,12 @@ unsafe fn toast(window: HWND, pin: &mut Pin, message: String) {
     invalidate(window);
 }
 
-unsafe fn copy(window: HWND, pin: &mut Pin, all: bool) {
+unsafe fn copy(window: HWND, pin: &mut Pin) {
     let Some(text) = &pin.text else { return };
     if text.lines().is_empty() {
         return;
     }
-    let value = if all {
-        ocr::text(text.lines())
-    } else {
-        text.copy_text()
-    };
+    let value = text.copy_text();
     match copy_text(window, &value) {
         Ok(()) => {
             let count = value.chars().filter(|c| !c.is_whitespace()).count();
@@ -1183,15 +1226,23 @@ unsafe fn track_leave(window: HWND, client: bool) {
     TrackMouseEvent(&mut track);
 }
 
-unsafe fn set_hover(window: HWND, pin: &mut Pin, hovering: bool, button: bool) {
+/// Shows the pushpin while the pointer (client coordinates) is near its corner.
+unsafe fn update_corner(window: HWND, pin: &mut Pin, point: Option<POINT>) {
+    let near = point.is_some_and(|point| pin.near_corner(point));
+    if pin.near_pushpin != near {
+        pin.near_pushpin = near;
+        invalidate(window);
+    }
+}
+
+unsafe fn set_hover(window: HWND, pin: &mut Pin, hovering: bool) {
     if pin.hovering != hovering {
         pin.hovering = hovering;
         invalidate(window);
     }
     if let Some(text) = &mut pin.text {
-        if text.hovering != hovering || text.button_hovered != button {
+        if text.hovering != hovering {
             text.hovering = hovering;
-            text.button_hovered = button;
             invalidate(window);
         }
     }
@@ -1232,6 +1283,9 @@ unsafe fn present(window: HWND, pin: &Pin) {
     paint_pin(window, pin, surface.dc, RECT { left: 0, top: 0, right: width, bottom: height });
     GdiFlush();
     compose(surface.bytes_mut(width, height), width, height, pin.image_rect(), pin.edge(), theme::palette().accent);
+    // Outside the image: drawn with its own alpha over the see-through room.
+    paint_pushpin_layer(surface.dc, pin);
+    GdiFlush();
     let blend = BLENDFUNCTION {
         BlendOp: AC_SRC_OVER as u8,
         BlendFlags: 0,
@@ -1345,7 +1399,7 @@ unsafe extern "system" fn pin_proc(
                 ScreenToClient(window, &mut point);
                 let view = (*pin).view(window);
                 let text = (*pin).text.as_ref().unwrap();
-                if text.selecting || text.over_text(view, point) || (*pin).over_button(window, point) {
+                if text.selecting || text.over_text(view, point) {
                     return HTCLIENT as LRESULT;
                 }
             }
@@ -1357,7 +1411,7 @@ unsafe extern "system" fn pin_proc(
             ScreenToClient(window, &mut point);
             let view = (*pin).view(window);
             let over_code = (*pin).text.as_ref().is_some_and(|text| text.code_at(view, point).is_some());
-            let cursor = if over_code || (*pin).over_pushpin(point) || (*pin).over_button(window, point) || (*pin).over_toggle(window, point) {
+            let cursor = if over_code || (*pin).over_pushpin(point) || (*pin).over_toggle(window, point) {
                 IDC_HAND
             } else {
                 IDC_IBEAM
@@ -1368,8 +1422,8 @@ unsafe extern "system" fn pin_proc(
         WM_MOUSEMOVE if !pin.is_null() => {
             let point = mouse_point(lparam);
             track_leave(window, true);
-            let button = (*pin).over_button(window, point);
-            set_hover(window, &mut *pin, true, button);
+            set_hover(window, &mut *pin, true);
+            update_corner(window, &mut *pin, Some(point));
             let view = (*pin).view(window);
             if let Some(text) = &mut (*pin).text {
                 let code = if text.selecting { None } else { text.code_at(view, point) };
@@ -1387,7 +1441,10 @@ unsafe extern "system" fn pin_proc(
         }
         WM_NCMOUSEMOVE if !pin.is_null() => {
             track_leave(window, false);
-            set_hover(window, &mut *pin, true, false);
+            set_hover(window, &mut *pin, true);
+            let mut point = mouse_point(lparam);
+            ScreenToClient(window, &mut point);
+            update_corner(window, &mut *pin, Some(point));
         }
         WM_MOUSELEAVE | WM_NCMOUSELEAVE if !pin.is_null() => {
             // Moving between the frame and the text also "leaves"; only the
@@ -1396,7 +1453,8 @@ unsafe extern "system" fn pin_proc(
             let mut point = POINT::default();
             GetCursorPos(&mut point);
             if WindowFromPoint(point) != window {
-                set_hover(window, &mut *pin, false, false);
+                set_hover(window, &mut *pin, false);
+                update_corner(window, &mut *pin, None);
                 if let Some(text) = &mut (*pin).text {
                     if text.hovered_code.take().is_some() {
                         invalidate(window);
@@ -1464,8 +1522,6 @@ unsafe extern "system" fn pin_proc(
             let code = (*pin).text.as_ref().and_then(|text| text.code_at(view, point));
             if let Some(index) = code {
                 use_code(window, &mut *pin, index);
-            } else if (*pin).over_button(window, point) {
-                copy(window, &mut *pin, true);
             } else {
                 let view = (*pin).view(window);
                 if let Some(text) = &mut (*pin).text {
@@ -1512,10 +1568,7 @@ unsafe extern "system" fn pin_proc(
             (*pin).read_from_element = wparam != 0 && result.is_ok();
             match result {
                 Ok((lines, codes)) => {
-                    let mut message = recognized_message(lines.len(), &codes);
-                    if wparam != 0 {
-                        message = message.replacen("识别到", "从程序读到", 1);
-                    }
+                    let message = recognized_message(lines.len(), &codes);
                     if let Some(text) = &mut (*pin).text {
                         text.status = Status::Ready(lines);
                         text.codes = codes;
@@ -1523,6 +1576,9 @@ unsafe extern "system" fn pin_proc(
                     if translating {
                         // The panel reports progress; Ctrl+C copies the translation.
                         start_translation(window, &mut *pin);
+                    } else if wparam != 0 {
+                        // Text from the program is there at once; no note over the picture.
+                        invalidate(window);
                     } else {
                         toast(window, &mut *pin, message);
                     }
@@ -1541,6 +1597,20 @@ unsafe extern "system" fn pin_proc(
                         None => show_error(window, &error),
                     }
                 }
+            }
+        }
+        ELEMENT_DONE if !pin.is_null() => {
+            let lines = *Box::from_raw(lparam as *mut Option<Vec<ocr::Line>>);
+            // 提取文字 from the menu in the meantime recognizes on its own.
+            if let (Some(lines), None) = (lines, &(*pin).text) {
+                if let Ok(image) = pin_image(&*pin) {
+                    (*pin).source = Some(image);
+                }
+                let mut text = TextLayer::new();
+                text.status = Status::Ready(lines);
+                (*pin).text = Some(text);
+                (*pin).read_from_element = true;
+                invalidate(window);
             }
         }
         TRANSLATE_DONE if !pin.is_null() => {
@@ -1665,7 +1735,7 @@ unsafe extern "system" fn pin_proc(
                     } else if (*pin).text.is_none() {
                         copy_image(window, &mut *pin);
                     } else {
-                        copy(window, &mut *pin, false);
+                        copy(window, &mut *pin);
                     }
                 }
                 b'A' => {
@@ -1750,9 +1820,7 @@ unsafe fn paint_pin(window: HWND, pin: &Pin, dc: HDC, client: RECT) {
         let label = if pin.show_original { TOGGLE_TRANSLATION } else { TOGGLE_ORIGINAL };
         ui::button(dc, button, label, pin.fonts.small, palette, false, palette.card, 7.0 * pin.scale);
     }
-    if let Some(rect) = pin.pushpin() {
-        paint_pushpin(dc, rect, pin.above);
-    }
+
     if let Some(badge) = pin.badge {
         paint_badge(dc, bounds, pin, badge);
     }
@@ -1853,22 +1921,46 @@ unsafe extern "system" fn popup_proc(popup: HWND, message: u32, wparam: WPARAM, 
     0
 }
 
-/// The pushpin: pressed down (accent, filled) while the pin stays above the
-/// others, raised (quiet, outlined) otherwise.
-unsafe fn paint_pushpin(dc: HDC, rect: RECT, down: bool) {
-    let palette = theme::palette();
-    let size = rect.right - rect.left;
-    if let Some(graphics) = Graphics::new(dc) {
-        let bounds = ui::to_f(rect);
-        if down {
-            graphics.fill_round(bounds, size as f32 / 2.0, argb(palette.accent, 240));
-        } else {
-            graphics.fill_round(bounds, size as f32 / 2.0, argb(palette.card, 210));
-            graphics.stroke_round(ui::inset(bounds, 0.5), size as f32 / 2.0, argb(palette.key_border, 230), 1.0);
-        }
+/// The see-through room above a pin's glow, in pixels at `scale`.
+fn pushpin_room(scale: f32) -> i32 {
+    let s = |value: i32| (value as f32 * scale).round() as i32;
+    (s(PUSHPIN + PUSHPIN_GAP) - GLOW).max(0)
+}
+
+/// The pushpin above the image's top-right corner while the pointer is near
+/// it: pressed down (accent, filled) while the pin stays above the others,
+/// raised (quiet, outlined) otherwise. Kept above, a quiet dot stays there
+/// when the pointer is away. Composed onto the finished premultiplied pin,
+/// so it keeps its own alpha outside the image.
+unsafe fn paint_pushpin_layer(dc: HDC, pin: &Pin) {
+    let Some(rect) = pin.pushpin_place() else { return };
+    let shown = pin.hovering && pin.near_pushpin;
+    if !shown && !pin.above {
+        return;
     }
-    let color = if down { 0x00ff_ffff } else { palette.secondary };
-    icons::paint(dc, ui::inflate(rect, -(size / 5)), Icon::Pin, color);
+    let size = rect.right - rect.left;
+    let palette = theme::palette();
+    let down = pin.above;
+    let drawn = crate::gdiplus::rasterize(size, |graphics| {
+        let bounds = [0.0, 0.0, size as f32, size as f32];
+        if !shown {
+            let radius = 3.5 * pin.scale;
+            let middle = size as f32 / 2.0;
+            graphics.fill_round([middle - radius, middle - radius, middle + radius, middle + radius], radius, argb(palette.accent, 190));
+        } else if down {
+            graphics.fill_round(bounds, size as f32 / 2.0, argb(palette.accent, 245));
+        } else {
+            graphics.fill_round(bounds, size as f32 / 2.0, argb(palette.card, 235));
+            graphics.stroke_round(ui::inset(bounds, 0.5), size as f32 / 2.0, argb(palette.key_border, 240), 1.0);
+        }
+    });
+    let Some(Ok((layer, _, _))) = drawn.map(|image| image.into_surface()) else { return };
+    if shown {
+        let color = if down { 0x00ff_ffff } else { palette.secondary };
+        icons::paint(layer.dc, ui::inflate(RECT { left: 0, top: 0, right: size, bottom: size }, -(size / 5)), Icon::Pin, color);
+    }
+    let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
+    AlphaBlend(dc, rect.left, rect.top, size, size, layer.dc, 0, 0, size, size, blend);
 }
 
 unsafe fn paint_badge(dc: HDC, image: RECT, pin: &Pin, badge: Badge) {
@@ -2099,7 +2191,8 @@ mod tests {
             select_only(first);
             // The second with the pointer over it: the raised pushpin and the hover glow.
             let (hovered, hovered_pin) = all[1];
-            set_hover(hovered, &mut *hovered_pin, true, false);
+            set_hover(hovered, &mut *hovered_pin, true);
+            (*hovered_pin).near_pushpin = true;
             for (index, (window, _)) in pins().into_iter().enumerate() {
                 let pin = GetWindowLongPtrW(window, GWLP_USERDATA) as *const Pin;
                 let name = if window == first { "selected-pinned" } else if window == hovered { "hovered" } else { "plain" };
@@ -2116,6 +2209,8 @@ mod tests {
                     paint_pin(window, &*pin, surface.dc, RECT { left: 0, top: 0, right: width, bottom: height });
                     GdiFlush();
                     compose(surface.bytes_mut(width, height), width, height, (*pin).image_rect(), edge, theme::palette().accent);
+                    paint_pushpin_layer(surface.dc, &*pin);
+                    GdiFlush();
                     let bounds = RECT { left: 0, top: 0, right: width, bottom: height };
                     let mut picture = crate::capture::Desktop { bounds, surface }.crop(bounds).unwrap();
                     // Over a mid-gray desktop, as the window would show.
@@ -2252,13 +2347,14 @@ mod tests {
                 (a, b)
             };
             let (pin_rect, popup_rect) = rects();
-            assert_eq!((pin_rect.left, pin_rect.top), (bounds.left - GLOW, bounds.top - GLOW), "the pin stays on the capture");
+            let room = (*pin).room();
+            assert_eq!((pin_rect.left, pin_rect.top), (bounds.left - GLOW, bounds.top - GLOW - room), "the pin stays on the capture");
             assert_eq!(popup_rect.left, pin_rect.right + (*pin).s(POPUP_GAP));
-            assert_eq!(popup_rect.top, pin_rect.top);
+            assert_eq!(popup_rect.top, pin_rect.top + room, "level with the image");
             assert_eq!(popup_rect.right - popup_rect.left, (*pin).s(pin_translate::WIDTH));
             SetWindowPos(window, null_mut(), 40, 260, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
             let (pin_rect, popup_rect) = rects();
-            assert_eq!((popup_rect.left, popup_rect.top), (pin_rect.right + (*pin).s(POPUP_GAP), pin_rect.top), "follows the pin");
+            assert_eq!((popup_rect.left, popup_rect.top), (pin_rect.right + (*pin).s(POPUP_GAP), pin_rect.top + room), "follows the pin");
             let start = std::time::Instant::now();
             let mut message = MSG::default();
             while (*pin).translate.as_ref().unwrap().busy() && start.elapsed().as_secs() < 30 {

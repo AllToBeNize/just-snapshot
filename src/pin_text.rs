@@ -1,5 +1,5 @@
 //! The text layer of a pin made with "extract text": recognition status,
-//! word selection by dragging (like Live Text), and the "copy all" button.
+//! word selection by dragging (like Live Text); Ctrl+A selects it all.
 //! Geometry is in source image pixels; `View` maps it onto the zoomed pin.
 
 use windows_sys::Win32::{
@@ -26,8 +26,6 @@ pub enum Status {
     Failed,
 }
 
-/// Width kept free at the top right for the pin's pushpin, in 96-DPI pixels.
-pub const PUSHPIN_ROOM: i32 = 30;
 
 pub struct TextLayer {
     pub status: Status,
@@ -38,7 +36,6 @@ pub struct TextLayer {
     pressed_at: Option<POINT>,
     pub selecting: bool,
     pub hovering: bool,
-    pub button_hovered: bool,
     /// Short feedback shown at the bottom, like "已复制".
     pub toast: Option<String>,
     /// QR codes and barcodes found next to the text.
@@ -85,7 +82,6 @@ impl TextLayer {
             pressed_at: None,
             selecting: false,
             hovering: false,
-            button_hovered: false,
             toast: None,
             codes: Vec::new(),
             hovered_code: None,
@@ -105,25 +101,6 @@ impl TextLayer {
             Status::Ready(lines) => lines,
             _ => &[],
         }
-    }
-
-    /// The "copy all" button in the top-right corner of the image.
-    pub fn button(&self, view: View, image: RECT, fonts: &Fonts, dc: HDC) -> Option<RECT> {
-        if self.lines().is_empty() {
-            return None;
-        }
-        let width = unsafe { ui::measure(dc, BUTTON_LABEL, fonts.small) } + view.s(20);
-        let height = view.s(26);
-        let margin = view.s(6);
-        // Left of the pin's pushpin in the top-right corner.
-        let right = image.right - margin - view.s(PUSHPIN_ROOM);
-        let rect = RECT {
-            left: right - width,
-            top: image.top + margin,
-            right,
-            bottom: image.top + margin + height,
-        };
-        (rect.left >= image.left && rect.bottom <= image.bottom).then_some(rect)
     }
 
     /// Whether `point` is on recognized text, where a drag selects instead
@@ -304,12 +281,6 @@ impl TextLayer {
             }
         }
         drop(graphics);
-        if self.hovering {
-            if let Some(button) = self.button(view, image, fonts, dc) {
-                let face = if self.button_hovered { palette.hover } else { palette.card };
-                ui::button(dc, button, BUTTON_LABEL, fonts.small, palette, false, face, 7.0 * view.scale);
-            }
-        }
         self.paint_codes(dc, view, image, fonts);
         let note = match (&self.status, &self.toast) {
             (Status::Recognizing, _) => Some("正在识别文字…"),
@@ -379,7 +350,6 @@ impl TextLayer {
     }
 }
 
-const BUTTON_LABEL: &str = "复制全部文字";
 
 /// A dark pill at the bottom-left of the image.
 unsafe fn paint_note(dc: HDC, view: View, image: RECT, fonts: &Fonts, note: &str) {
@@ -654,6 +624,25 @@ mod tests {
         assert_eq!(layer.copy_text(), "cached_user_name");
         layer.select_word(view, POINT { x: 12, y: 7 });
         assert_eq!(layer.copy_text(), "564");
+    }
+
+    #[test]
+    fn whole_proportional_lines_need_their_carets() {
+        // Prose lines given whole (one word each, no carets) average out to
+        // about the same width per character, so they pass for code and the
+        // highlight drifts off the letters: text read from a program carries
+        // the carets the program placed.
+        let prose = |text: &str, width: f32, top: f32| Line {
+            words: vec![Word { text: text.into(), rect: [0.0, top, width, top + 16.0], spaced: false, carets: Vec::new() }],
+        };
+        let lines = vec![
+            prose("Will it fit in the little window here", 236.0, 0.0),
+            prose("Most users keep the default settings", 251.0, 20.0),
+        ];
+        assert!(monospace(&lines), "estimated carets would treat this prose as fixed-width");
+        let carets: Vec<f32> = (0..=4).map(|index| [0.0, 14.0, 18.0, 21.0, 24.0][index]).collect();
+        let exact = Word { text: "Will".into(), rect: [0.0, 0.0, 24.0, 16.0], spaced: false, carets };
+        assert_eq!(caret_x(&exact, 2, true), 18.0, "given carets win over any estimate");
     }
 
     #[test]

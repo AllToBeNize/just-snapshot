@@ -35,6 +35,7 @@ pub(super) unsafe fn update_drag(window: HWND, point: POINT, end: bool) -> bool 
         invalidate_change(window, old, new, canvas);
         refresh_toolbar(window);
         refresh_hint(window);
+        refresh_layer_note(window);
         if end {
             ReleaseCapture();
         }
@@ -94,6 +95,7 @@ pub(super) unsafe fn hover(window: HWND, point: POINT) {
     });
     if let Some((drawn, previous)) = change {
         glide_from(window, drawn, previous);
+        refresh_layer_note(window);
     }
 }
 
@@ -157,6 +159,7 @@ pub(super) unsafe fn refine_target(window: HWND) {
     });
     if let Some((drawn, previous)) = change {
         glide_from(window, drawn, previous);
+        refresh_layer_note(window);
     }
 }
 
@@ -197,6 +200,7 @@ pub(super) unsafe fn select_screen(window: HWND) {
         hide_loupe(window);
         refresh_toolbar(window);
         refresh_hint(window);
+        refresh_layer_note(window);
         let mut point = cursor;
         ScreenToClient(window, &mut point);
         update_cursor(point);

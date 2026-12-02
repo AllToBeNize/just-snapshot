@@ -44,10 +44,10 @@ use crate::{
         HANDLES,
     },
     show_error,
-    targets::{self, ElementProbe, Request, WindowTarget, ELEMENT_READY},
+    targets::{self, ElementProbe, Layer, Request, WindowTarget, ELEMENT_READY},
     text_mark::{handle_cursor, TextHandle, TextMark},
     text_render::{self, PRINT_BACKGROUND},
-    toolbar::{paint_size_badge, paint_tooltip, Action, Toolbar},
+    toolbar::{paint_size_badge, paint_tooltip, size_badge_width, Action, Toolbar},
     typography,
 };
 
@@ -195,9 +195,11 @@ struct Selection {
     /// The box for typing an exact size, over the size badge.
     size_input: Option<HWND>,
     /// Elements under the pointer from the last probe, in screen coordinates.
-    element_layers: Vec<RECT>,
+    element_layers: Vec<Layer>,
     /// A layer chosen with the side buttons, kept until the pointer moves.
     layer: Option<LayerPick>,
+    /// Which layer the automatic selection is on and what it is, for the badge.
+    layer_note: Option<String>,
     /// Marks picked with the select tool, moved together.
     picked: Vec<usize>,
     /// Picking an area to record, with the recording options its toolbar toggles.
@@ -616,6 +618,7 @@ unsafe fn open_selection(instance: HINSTANCE, start: Start) -> io::Result<()> {
         size_input: None,
         element_layers: Vec::new(),
         layer: None,
+        layer_note: None,
         picked: Vec::new(),
         pick_drag: None,
         search: None,

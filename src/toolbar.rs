@@ -187,13 +187,14 @@ const LABEL_TEXT: [&str; ACTIONS.len()] = [
 /// Indexes of the first button in every group after the first.
 const GROUP_STARTS: [usize; 3] = [8, 10, 13];
 const OFFSET: i32 = 8;
-const GROUP_GAP: i32 = 11;
+const GROUP_GAP: i32 = 9;
 const PADDING: i32 = 4;
-const HEIGHT: i32 = 46;
-const MAX_CELL: i32 = 38;
-/// Lucide's native size, so strokes land on whole pixels.
-const ICON: i32 = 24;
-const RADIUS: f32 = 10.0;
+/// Compact, so it covers little of what is around the selection.
+const HEIGHT: i32 = 40;
+const MAX_CELL: i32 = 32;
+/// Rasterized at this exact size from Lucide's vectors.
+const ICON: i32 = 20;
+const RADIUS: f32 = 9.0;
 /// Height of the panel shadow, included at the bottom of every panel's bounds.
 pub const SHADOW: i32 = 2;
 
@@ -466,6 +467,17 @@ pub unsafe fn paint_button(
 pub unsafe fn paint_tooltip(dc: HDC, bounds: RECT, label: *const u16) {
     let palette = theme::palette();
     paint_label(dc, bounds, label, palette.tooltip, palette.tooltip_text, true);
+}
+
+/// Width of a size badge label (NUL-terminated) in its font.
+pub unsafe fn size_badge_width(label: &[u16]) -> i32 {
+    let dc = GetDC(std::ptr::null_mut());
+    let previous = SelectObject(dc, typography::font(TextStyle::Dimensions));
+    let mut size = windows_sys::Win32::Foundation::SIZE::default();
+    GetTextExtentPoint32W(dc, label.as_ptr(), label.len().saturating_sub(1) as i32, &mut size);
+    SelectObject(dc, previous);
+    ReleaseDC(std::ptr::null_mut(), dc);
+    size.cx
 }
 
 pub unsafe fn paint_size_badge(dc: HDC, bounds: RECT, label: *const u16) {

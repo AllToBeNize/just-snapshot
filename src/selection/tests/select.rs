@@ -72,7 +72,7 @@ fn side_buttons_step_through_layers_until_the_mouse_moves() {
             let selection = session.as_mut().unwrap();
             selection.automatic = true;
             selection.rect = rect(100, 100, 200, 200);
-            selection.element_layers = vec![rect(100, 100, 200, 200), rect(101, 99, 201, 200), rect(50, 50, 300, 300)];
+            selection.element_layers = [rect(100, 100, 200, 200), rect(101, 99, 201, 200), rect(50, 50, 300, 300)].map(|rect| crate::targets::Layer::new(rect, "窗格", "")).to_vec();
             selection.targets = vec![targets::WindowTarget { id: 1, rect: rect(20, 20, 400, 400) }];
             selection.target = Some(1);
             selection.pointer = Some(POINT { x: 150, y: 150 });

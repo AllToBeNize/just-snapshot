@@ -41,7 +41,7 @@ pub(super) unsafe fn invalidate_change(window: HWND, old: RECT, new: RECT, canva
         {
             for badge in [old, new]
                 .into_iter()
-                .filter_map(|rect| size_badge(rect, desktop, canvas))
+                .filter_map(|rect| badge_reach(rect, desktop, canvas))
             {
                 invalidate(window, &badge, 0);
             }
@@ -49,7 +49,22 @@ pub(super) unsafe fn invalidate_change(window: HWND, old: RECT, new: RECT, canva
     }
 }
 
+/// The size badge's width, and the most a layer name can widen it to.
+const BADGE_WIDTH: i32 = 176;
+const BADGE_MAX: i32 = 480;
+
+/// Where the size badge is, as wide as it is without a layer name (its
+/// click target for typing a size).
 pub(super) unsafe fn size_badge(rect: RECT, desktop: RECT, canvas: RECT) -> Option<RECT> {
+    badge_with(rect, BADGE_WIDTH, desktop, canvas)
+}
+
+/// Everywhere the badge can be with any layer name, for repainting.
+pub(super) unsafe fn badge_reach(rect: RECT, desktop: RECT, canvas: RECT) -> Option<RECT> {
+    badge_with(rect, BADGE_MAX, desktop, canvas)
+}
+
+unsafe fn badge_with(rect: RECT, width: i32, desktop: RECT, canvas: RECT) -> Option<RECT> {
     if outline_empty(rect) {
         return None;
     }
@@ -59,7 +74,6 @@ pub(super) unsafe fn size_badge(rect: RECT, desktop: RECT, canvas: RECT) -> Opti
     })
     .and_then(|info| overlay_rect(info.rcMonitor, desktop))
     .unwrap_or(canvas);
-    let width = 176;
     let height = 24;
     if monitor.right - monitor.left < width || monitor.bottom - monitor.top < height {
         return None;
@@ -276,18 +290,16 @@ unsafe fn compose(selection: &Selection, area: RECT, region: Option<HRGN>) {
     let under = (opacity < 1.0)
         .then(|| keep_under(dc, &chrome_bounds(selection), area))
         .flatten();
-    if let Some(badge) = size_badge(rect, selection.desktop.bounds, selection.canvas)
+    // The size it is gliding to, not the frames on the way, and while
+    // choosing automatically the layer it is on.
+    let target = selection.rect;
+    let note = selection.layer_note.as_ref().filter(|_| selection.automatic).map(|note| format!(" · {note}")).unwrap_or_default();
+    let label = crate::wide(&format!("{} × {} px{note}", target.right - target.left, target.bottom - target.top));
+    let width = if note.is_empty() { BADGE_WIDTH } else { (size_badge_width(&label) + 24).clamp(BADGE_WIDTH, BADGE_MAX) };
+    if let Some(badge) = badge_with(rect, width, selection.desktop.bounds, selection.canvas)
         .filter(|badge| intersect(*badge, area).is_some())
     {
-        let layer = selection.layer.as_ref().map(|pick| format!(" · 层 {}", pick.label())).unwrap_or_default();
-        // The size it is gliding to, not the frames on the way.
-        let target = selection.rect;
-        let size = crate::wide(&format!(
-            "{} × {} px{layer}",
-            target.right - target.left,
-            target.bottom - target.top
-        ));
-        paint_size_badge(dc, badge, size.as_ptr());
+        paint_size_badge(dc, badge, label.as_ptr());
     }
     if let Some(toolbar) = selection.toolbar {
         if intersect(toolbar.bounds, area).is_some() {

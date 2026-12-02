@@ -195,7 +195,7 @@ pub(super) unsafe fn chrome_bounds(selection: &Selection) -> Vec<RECT> {
         .chain(selection.options.map(|options| options.bounds))
         .chain(selection.panel_bar.map(|bar| bar.bounds))
         .chain(current_tip(selection).map(|(bounds, _)| bounds))
-        .chain(size_badge(shown, selection.desktop.bounds, selection.canvas))
+        .chain(badge_reach(shown, selection.desktop.bounds, selection.canvas))
         .collect()
 }
 

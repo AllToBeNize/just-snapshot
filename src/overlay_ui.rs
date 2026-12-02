@@ -365,7 +365,13 @@ impl HintPanel {
         let hidden = self.hidden;
         let title_height = if hidden { 0 } else { TITLE_HEIGHT };
         let sections = if hidden {
-            vec![(w!(""), vec![(HintInput::Bound(Binding::ShowHints), w!("显示快捷键提示"))])]
+            // Folded, it still says how to get the toolbar out of the way;
+            // typing text takes the space, so not then.
+            let mut rows = vec![(HintInput::Bound(Binding::ShowHints), w!("显示快捷键提示"))];
+            if mode != HintMode::EditText {
+                rows.push((HintInput::Key("按住 Space"), w!("临时隐藏工具栏")));
+            }
+            vec![(w!(""), rows)]
         } else {
             mode.sections()
         };
@@ -740,7 +746,7 @@ mod tests {
     use std::ptr::null_mut;
 
     #[test]
-    fn hidden_hints_fold_to_one_line_and_open_again() {
+    fn hidden_hints_fold_to_two_lines_and_open_again() {
         unsafe {
             let area = RECT { right: 800, bottom: 600, ..Default::default() };
             let source = Surface::new(null_mut(), area.right, area.bottom).unwrap();
@@ -751,9 +757,9 @@ mod tests {
             let [before, folded] = hint.set_hidden(source.dc, true).unwrap();
             assert_eq!(r(before), r(open));
             assert_eq!(folded.bottom, open.bottom, "stays anchored at the bottom");
-            assert_eq!(folded.bottom - folded.top, ROW_HEIGHT + 2 * PANEL_INSET, "one line, no title");
+            assert_eq!(folded.bottom - folded.top, 2 * ROW_HEIGHT + 2 * PANEL_INSET, "the fold key and the hide key, no title");
             assert!(folded.right - folded.left < 300);
-            // Mode changes while folded keep the one line.
+            // Mode changes while folded keep the two lines.
             let [_, still] = hint.set_mode(source.dc, HintMode::Automatic).unwrap();
             assert_eq!(r(still), r(folded));
             let [_, reopened] = hint.set_hidden(source.dc, false).unwrap();
