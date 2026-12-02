@@ -20,7 +20,8 @@ use windows::{
         UI::Accessibility::{
             AccessibleObjectFromWindow, CUIAutomation8, IAccessible, IUIAutomation, IUIAutomation2,
             IUIAutomationCacheRequest, IUIAutomationCondition, TreeScope_Children,
-            UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId, UIA_IsOffscreenPropertyId,
+            GetRoleTextW, UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId,
+            UIA_IsOffscreenPropertyId, UIA_LocalizedControlTypePropertyId, UIA_NamePropertyId,
             UIA_TextControlTypeId,
         },
     },
@@ -148,24 +149,63 @@ pub unsafe fn active_window() -> Option<RECT> {
     screen.or_else(|| intersect(rect, rect))
 }
 
-/// Rectangles under one point as distinct layers, smallest first: near
-/// duplicates (every edge within 3 px) count once.
-pub fn layers(mut rects: Vec<RECT>, point: POINT) -> Vec<RECT> {
-    rects.retain(|rect| rect.left < rect.right && rect.top < rect.bottom && contains(*rect, point));
-    rects.sort_by_key(|&rect| area(rect));
-    let mut distinct: Vec<RECT> = Vec::new();
-    for rect in rects {
-        let same = |other: &RECT| {
-            (other.left - rect.left).abs() <= 3
-                && (other.top - rect.top).abs() <= 3
-                && (other.right - rect.right).abs() <= 3
-                && (other.bottom - rect.bottom).abs() <= 3
-        };
-        if !distinct.iter().any(same) {
-            distinct.push(rect);
+/// One thing the selection can snap to under the pointer: a control, a
+/// child window, the window, the screen.
+#[derive(Clone, Default)]
+pub struct Layer {
+    pub rect: RECT,
+    /// 「按钮「保存」」, 「文档」: what it is and what it is called, for the size badge.
+    pub name: String,
+}
+
+impl Layer {
+    pub fn new(rect: RECT, kind: &str, name: &str) -> Self {
+        Self { rect, name: layer_name(kind, name) }
+    }
+}
+
+/// 「类型「名称」」, the name cut short and on one line.
+pub fn layer_name(kind: &str, name: &str) -> String {
+    const LONGEST: usize = 18;
+    let kind = kind.trim();
+    let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    let name = if name.chars().count() > LONGEST {
+        format!("{}…", name.chars().take(LONGEST).collect::<String>())
+    } else {
+        name
+    };
+    match (kind.is_empty(), name.is_empty()) {
+        (_, true) => kind.to_string(),
+        (true, false) => format!("「{name}」"),
+        (false, false) => format!("{kind}「{name}」"),
+    }
+}
+
+pub fn same_rect(a: RECT, b: RECT) -> bool {
+    (a.left - b.left).abs() <= 3 && (a.top - b.top).abs() <= 3 && (a.right - b.right).abs() <= 3 && (a.bottom - b.bottom).abs() <= 3
+}
+
+/// Layers under one point as distinct ones, smallest first: near duplicates
+/// (every edge within 3 px) count once, under the first name found.
+pub fn layers(mut found: Vec<Layer>, point: POINT) -> Vec<Layer> {
+    found.retain(|layer| layer.rect.left < layer.rect.right && layer.rect.top < layer.rect.bottom && contains(layer.rect, point));
+    found.sort_by_key(|layer| area(layer.rect));
+    let mut distinct: Vec<Layer> = Vec::new();
+    for layer in found {
+        match distinct.iter_mut().find(|other| same_rect(other.rect, layer.rect)) {
+            Some(other) if other.name.is_empty() => other.name = layer.name,
+            Some(_) => {}
+            None => distinct.push(layer),
         }
     }
     distinct
+}
+
+/// A window's title, for naming its layer.
+pub unsafe fn window_title(window: HWND) -> String {
+    let mut text = [0u16; 128];
+    let length = GetWindowTextW(window, text.as_mut_ptr(), text.len() as i32).max(0) as usize;
+    String::from_utf16_lossy(&text[..length])
 }
 
 /// Every monitor's rectangle in screen coordinates.
@@ -195,7 +235,7 @@ pub struct ElementMatch {
     pub region: Option<ElementRegion>,
     /// Every element and child window found under the point on the way
     /// down, in screen coordinates: the layers the side buttons step through.
-    pub layers: Vec<RECT>,
+    pub layers: Vec<Layer>,
 }
 
 #[derive(Clone, Copy)]
@@ -277,7 +317,7 @@ impl ElementProbe {
 unsafe fn find_element(
     request: Request,
     automation: &OnceCell<Option<Automation>>,
-) -> (Option<ElementRegion>, Vec<RECT>) {
+) -> (Option<ElementRegion>, Vec<Layer>) {
     let mut layers = Vec::new();
     let region = find_element_into(request, automation, &mut layers);
     (region, layers)
@@ -286,7 +326,7 @@ unsafe fn find_element(
 unsafe fn find_element_into(
     request: Request,
     automation: &OnceCell<Option<Automation>>,
-    layers: &mut Vec<RECT>,
+    layers: &mut Vec<Layer>,
 ) -> Option<ElementRegion> {
     let window = request.window.id as HWND;
     if IsHungAppWindow(window) != 0 {
@@ -318,7 +358,7 @@ unsafe fn find_element_into(
         .or(region)
 }
 
-unsafe fn child_at(request: Request, layers: &mut Vec<RECT>) -> Option<(HWND, RECT)> {
+unsafe fn child_at(request: Request, layers: &mut Vec<Layer>) -> Option<(HWND, RECT)> {
     let root = request.window.id as HWND;
     let mut parent = root;
     let mut bounds = request.window.rect;
@@ -341,7 +381,7 @@ unsafe fn child_at(request: Request, layers: &mut Vec<RECT>) -> Option<(HWND, RE
         };
         parent = child;
         bounds = clipped;
-        layers.push(clipped);
+        layers.push(Layer::new(clipped, "子窗口", &window_title(child)));
     }
     (parent != root).then_some((parent, bounds))
 }
@@ -351,7 +391,7 @@ unsafe fn msaa_at(
     bounds: RECT,
     point: POINT,
     deadline: Instant,
-    layers: &mut Vec<RECT>,
+    layers: &mut Vec<Layer>,
 ) -> Option<RECT> {
     let mut raw = null_mut();
     AccessibleObjectFromWindow(
@@ -382,7 +422,7 @@ unsafe fn msaa_at(
             VT_I4 => {
                 if let Some(rect) = accessible_bounds(&object, &hit, clip, point) {
                     best = Some(rect);
-                    layers.push(rect);
+                    layers.push(accessible_layer(&object, &hit, rect));
                 }
                 break;
             }
@@ -394,11 +434,27 @@ unsafe fn msaa_at(
         if let Some(rect) = accessible_bounds(&next, &self_id, clip, point) {
             clip = rect;
             best = Some(rect);
-            layers.push(rect);
+            layers.push(accessible_layer(&next, &self_id, rect));
         }
         object = next;
     }
     best
+}
+
+/// An MSAA object's layer, named by its role and name.
+unsafe fn accessible_layer(object: &IAccessible, child: &VARIANT, rect: RECT) -> Layer {
+    let role = object
+        .get_accRole(child)
+        .ok()
+        .and_then(|role| u32::try_from(&role).ok())
+        .map(|role| {
+            let mut text = [0u16; 64];
+            let length = GetRoleTextW(role, Some(&mut text)) as usize;
+            String::from_utf16_lossy(&text[..length.min(text.len())])
+        })
+        .unwrap_or_default();
+    let name = object.get_accName(child).map(|name| name.to_string()).unwrap_or_default();
+    Layer::new(rect, &role, &name)
 }
 
 unsafe fn accessible_bounds(
@@ -448,6 +504,8 @@ impl Automation {
         cache.AddProperty(UIA_BoundingRectanglePropertyId)?;
         cache.AddProperty(UIA_IsOffscreenPropertyId)?;
         cache.AddProperty(UIA_ControlTypePropertyId)?;
+        cache.AddProperty(UIA_NamePropertyId)?;
+        cache.AddProperty(UIA_LocalizedControlTypePropertyId)?;
         let condition = client.CreateTrueCondition()?;
         Ok(Self {
             client,
@@ -456,7 +514,7 @@ impl Automation {
         })
     }
 
-    unsafe fn find(&self, request: Request, layers: &mut Vec<RECT>) -> windows::core::Result<Option<ElementRegion>> {
+    unsafe fn find(&self, request: Request, layers: &mut Vec<Layer>) -> windows::core::Result<Option<ElementRegion>> {
         let deadline = Instant::now() + Duration::from_millis(100);
         let root = self
             .client
@@ -509,7 +567,9 @@ impl Automation {
                     continue;
                 };
                 if contains(rect, request.point) {
-                    layers.push(rect);
+                    let kind = child.CachedLocalizedControlType().map(|kind| kind.to_string()).unwrap_or_default();
+                    let name = child.CachedName().map(|name| name.to_string()).unwrap_or_default();
+                    layers.push(Layer::new(rect, &kind, &name));
                     let size = area(rect);
                     let weak = size * 10 >= area(request.window.rect) * 9
                         || child
@@ -536,22 +596,32 @@ mod desktop_tests {
     use super::*;
 
     #[test]
+    fn layer_names_are_short_and_on_one_line() {
+        assert_eq!(layer_name("按钮", "  保存\n设置 "), "按钮「保存 设置」");
+        assert_eq!(layer_name("文档", ""), "文档");
+        assert_eq!(layer_name("", "user_name"), "「user_name」");
+        assert_eq!(layer_name("链接", "a very long link text that keeps going"), "链接「a very long link t…」");
+    }
+
+    #[test]
     fn layers_are_distinct_contain_the_point_and_grow() {
         let rect = |left, top, right, bottom| RECT { left, top, right, bottom };
         let point = POINT { x: 50, y: 50 };
         let found = layers(
             vec![
-                rect(0, 0, 1920, 1080),
-                rect(40, 40, 60, 60),
-                rect(0, 0, 400, 300),
-                rect(41, 39, 61, 60),
-                rect(100, 100, 200, 200),
-                rect(10, 10, 300, 200),
+                Layer::new(rect(0, 0, 1920, 1080), "屏幕", ""),
+                Layer::new(rect(40, 40, 60, 60), "", ""),
+                Layer::new(rect(0, 0, 400, 300), "窗口", "Settings"),
+                Layer::new(rect(41, 39, 61, 60), "按钮", "保存"),
+                Layer::new(rect(100, 100, 200, 200), "", ""),
+                Layer::new(rect(10, 10, 300, 200), "窗格", ""),
             ],
             point,
         );
-        let edges: Vec<_> = found.iter().map(|r| (r.left, r.top, r.right, r.bottom)).collect();
+        let edges: Vec<_> = found.iter().map(|l| (l.rect.left, l.rect.top, l.rect.right, l.rect.bottom)).collect();
         assert_eq!(edges, vec![(40, 40, 60, 60), (10, 10, 300, 200), (0, 0, 400, 300), (0, 0, 1920, 1080)]);
+        let names: Vec<_> = found.iter().map(|l| l.name.as_str()).collect();
+        assert_eq!(names, vec!["按钮「保存」", "窗格", "窗口「Settings」", "屏幕"], "a duplicate lends its name");
     }
 
     /// Needs a real desktop session: `<test binary> desktop --ignored --nocapture`.

@@ -16,21 +16,27 @@ use windows::{
             Ole::{SafeArrayAccessData, SafeArrayDestroy, SafeArrayGetUBound, SafeArrayUnaccessData},
         },
         UI::Accessibility::{
-            CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationCacheRequest, IUIAutomationCondition,
+            AccessibleObjectFromWindow, CUIAutomation8, IAccessible, IUIAutomation, IUIAutomation2, IUIAutomationCacheRequest, IUIAutomationCondition,
             IUIAutomationElement, IUIAutomationTextPattern, IUIAutomationTextRange, TextPatternRangeEndpoint_End,
-            TextPatternRangeEndpoint_Start, TextUnit_Line, TextUnit_Word, TreeScope_Children,
+            TextPatternRangeEndpoint_Start, TextUnit, TextUnit_Character, TextUnit_Line, TextUnit_Word, TreeScope_Children,
             UIA_BoundingRectanglePropertyId, UIA_IsOffscreenPropertyId, UIA_IsTextPatternAvailablePropertyId,
             UIA_TextPatternId,
         },
     },
 };
 use windows_sys::Win32::{
-    Foundation::{HWND, POINT, RECT},
-    Graphics::Gdi::ScreenToClient,
-    UI::WindowsAndMessaging::{ChildWindowFromPointEx, GetWindowRect, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT},
+    Foundation::{HWND, LPARAM, POINT, RECT},
+    UI::WindowsAndMessaging::{EnumChildWindows, GetClassNameW, GetWindowRect, IsWindowVisible, OBJID_CLIENT},
 };
 
 use crate::ocr::{Line, Word};
+
+/// `SNAPSHOT_ELEMENT_TRACE=1`: each step of a read goes to stderr.
+fn trace(step: impl FnOnce() -> String) {
+    if std::env::var_os("SNAPSHOT_ELEMENT_TRACE").is_some() {
+        eprintln!("element_text: {}", step());
+    }
+}
 
 /// Where a capture came from: the top-level window under its middle and the
 /// captured area, both on screen.
@@ -43,9 +49,10 @@ pub struct Source {
 /// Past this the read gives up and recognition takes over.
 const BUDGET: Duration = Duration::from_millis(1500);
 const MAX_LINES: usize = 400;
-const MAX_WORDS: usize = 4000;
-/// A line this far over the capture's sides is read word by word instead.
-const SLACK: f64 = 3.0;
+const MAX_WORDS: usize = 8000;
+/// Characters are read one by one (exact carets) for this long; the rest
+/// of the lines go word by word.
+const EXACT: Duration = Duration::from_millis(900);
 
 /// The text inside `source.screen`, in image pixels, or `None` when the
 /// program does not offer it (then recognition reads the picture). Blocks;
@@ -67,6 +74,7 @@ struct Reader {
     children: IUIAutomationCondition,
     source: Source,
     deadline: Instant,
+    exact_until: Instant,
     words: usize,
 }
 
@@ -82,7 +90,8 @@ impl Reader {
         cache.AddProperty(UIA_IsOffscreenPropertyId).ok()?;
         cache.AddProperty(UIA_IsTextPatternAvailablePropertyId).ok()?;
         let children = automation.CreateTrueCondition().ok()?;
-        Some(Self { automation, cache, children, source, deadline: Instant::now() + BUDGET, words: 0 })
+        let now = Instant::now();
+        Some(Self { automation, cache, children, source, deadline: now + BUDGET, exact_until: now + EXACT, words: 0 })
     }
 
     fn center(&self) -> POINT {
@@ -96,15 +105,46 @@ impl Reader {
 
     unsafe fn read(mut self) -> Option<Vec<Line>> {
         let top = self.source.window as HWND;
-        let child = deepest_child(top, self.center());
-        for window in [child, top] {
-            let Ok(root) = self.automation.ElementFromHandle(AutomationHwnd(window as _)) else {
-                continue;
+        let windows = windows_at(top, self.center());
+        trace(|| {
+            let names: Vec<String> = windows.iter().map(|&window| format!("{window:?} {}", class_name(window))).collect();
+            format!("windows under the middle, smallest first: {}", names.join(", "))
+        });
+        // Chromium builds a page's accessibility tree once an MSAA client
+        // asks the window about a point, as the hover probe does in `targets`.
+        wake_page_tree(top, self.center());
+        // A browser builds its page's tree once something asks for it; the
+        // second look finds the page.
+        for attempt in 0..3 {
+            if attempt > 0 {
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            if let Some(lines) = self.read_from(&windows).filter(|lines| !lines.is_empty()) {
+                return Some(lines);
+            }
+            if self.late() {
+                break;
+            }
+        }
+        None
+    }
+
+    unsafe fn read_from(&mut self, windows: &[HWND]) -> Option<Vec<Line>> {
+        for &window in windows {
+            let root = match self.automation.ElementFromHandle(AutomationHwnd(window as _)) {
+                Ok(root) => root,
+                Err(error) => {
+                    trace(|| format!("window {window:?}: no element ({error})"));
+                    continue;
+                }
             };
             if let Some(pattern) = self.pattern_on_path(root) {
-                return self.lines(&pattern);
+                let lines = self.lines(&pattern);
+                trace(|| format!("window {window:?}: {:?} lines", lines.as_ref().map(Vec::len)));
+                return lines;
             }
-            if window == top || self.late() {
+            trace(|| format!("window {window:?}: no text pattern on the way to {},{}", self.center().x, self.center().y));
+            if self.late() {
                 break;
             }
         }
@@ -112,43 +152,57 @@ impl Reader {
     }
 
     /// The outermost element offering text on the way down to the capture's
-    /// middle: a web page's document rather than one paragraph of it.
+    /// middle: a web page's document rather than one paragraph of it. Goes
+    /// into groups with no rectangle of their own too (browsers have them),
+    /// like the hover probe in `targets`.
     unsafe fn pattern_on_path(&self, root: IUIAutomationElement) -> Option<IUIAutomationTextPattern> {
         let center = self.center();
-        let mut element = root.BuildUpdatedCache(&self.cache).ok()?;
-        for _ in 0..40 {
+        let mut stack = vec![(root.BuildUpdatedCache(&self.cache).ok()?, 0)];
+        for _ in 0..400 {
             if self.late() {
                 return None;
             }
+            let (element, depth) = stack.pop()?;
             let offers_text = element
                 .GetCachedPropertyValue(UIA_IsTextPatternAvailablePropertyId)
                 .ok()
                 .and_then(|value| bool::try_from(&value).ok())
                 .unwrap_or(false);
-            if offers_text {
+            trace(|| {
+                let bounds = element.CachedBoundingRectangle().unwrap_or_default();
+                let name = element.CurrentLocalizedControlType().map(|kind| kind.to_string()).unwrap_or_default();
+                format!("depth {depth}: {name} [{},{} {},{}] text {offers_text}", bounds.left, bounds.top, bounds.right, bounds.bottom)
+            });
+            // Only what covers the middle: a browser keeps hidden edit boxes
+            // with no rectangle that offer text too.
+            let covers = element.CachedBoundingRectangle().is_ok_and(|bounds| {
+                bounds.left <= center.x && center.x < bounds.right && bounds.top <= center.y && center.y < bounds.bottom
+            });
+            if offers_text && covers {
                 if let Ok(pattern) = element.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) {
                     return Some(pattern);
                 }
             }
-            let children = element.FindAllBuildCache(TreeScope_Children, &self.children, &self.cache).ok()?;
-            let count = children.Length().ok()?.min(512);
-            let mut next = None;
-            for index in 0..count {
+            let Ok(children) = element.FindAllBuildCache(TreeScope_Children, &self.children, &self.cache) else {
+                continue;
+            };
+            let count = children.Length().unwrap_or(0).min(512);
+            // Pushed last to first, so the first child is looked at first.
+            for index in (0..count).rev() {
                 let Ok(child) = children.GetElement(index) else { continue };
                 if child.CachedIsOffscreen().is_ok_and(|offscreen| offscreen.as_bool()) {
                     continue;
                 }
                 let Ok(bounds) = child.CachedBoundingRectangle() else { continue };
+                let empty = bounds.left >= bounds.right || bounds.top >= bounds.bottom;
                 let inside = bounds.left <= center.x
                     && center.x < bounds.right
                     && bounds.top <= center.y
                     && center.y < bounds.bottom;
-                if inside {
-                    next = Some(child);
-                    break;
+                if empty || inside {
+                    stack.push((child, depth + 1));
                 }
             }
-            element = next?;
         }
         None
     }
@@ -158,7 +212,9 @@ impl Reader {
     unsafe fn lines(&mut self, pattern: &IUIAutomationTextPattern) -> Option<Vec<Line>> {
         let screen = self.source.screen;
         let at = |x, y| pattern.RangeFromPoint(AutomationPoint { x, y });
-        let range = match (at(screen.left + 1, screen.top + 1), at(screen.right - 2, screen.bottom - 2)) {
+        let corners = (at(screen.left + 1, screen.top + 1), at(screen.right - 2, screen.bottom - 2));
+        trace(|| format!("range from points: {} / {}", corners.0.is_ok(), corners.1.is_ok()));
+        let range = match corners {
             (Ok(start), Ok(end)) => {
                 let (start, end) = if start.CompareEndpoints(TextPatternRangeEndpoint_Start, &end, TextPatternRangeEndpoint_Start).ok()? > 0 {
                     (end, start)
@@ -195,67 +251,59 @@ impl Reader {
         Some(lines)
     }
 
-    /// One line of the program's text: whole when it sits on one row inside
-    /// the capture, else word by word, keeping the words inside.
+    /// One line of the program's text, character by character so every
+    /// caret sits where the program drew it; word by word (carets then
+    /// estimated inside each word) once that has taken too long.
     unsafe fn line(&mut self, range: &IUIAutomationTextRange, lines: &mut Vec<Line>) -> Option<()> {
-        let rects = bounding_rects(range);
-        if rects.is_empty() {
-            return Some(());
-        }
-        let screen = self.source.screen;
-        let union = union(&rects);
-        let one_row = rects.iter().all(|rect| rect[1] < union[3] && rect[3] > union[1] && rect[3] - rect[1] > (union[3] - union[1]) * 0.6);
-        let inside = union[0] >= f64::from(screen.left) - SLACK
-            && union[2] <= f64::from(screen.right) + SLACK
-            && union[1] >= f64::from(screen.top) - SLACK
-            && union[3] <= f64::from(screen.bottom) + SLACK;
-        if one_row && rects.len() == 1 && inside {
-            let text = range_text(range);
-            if let Some(word) = self.word(text.trim_end(), union, false) {
-                lines.push(Line { words: vec![word] });
+        if Instant::now() < self.exact_until {
+            let mut exact = Vec::new();
+            if self.walk(range, TextUnit_Character, &mut exact)? {
+                lines.append(&mut exact);
+                return Some(());
             }
-            return Some(());
         }
-        // Several pieces (wrapped, cells side by side) or cut by the capture's sides.
-        let words = range.Clone().ok()?;
-        words.MoveEndpointByRange(TextPatternRangeEndpoint_End, &words, TextPatternRangeEndpoint_Start).ok()?;
-        words.ExpandToEnclosingUnit(TextUnit_Word).ok()?;
+        self.walk(range, TextUnit_Word, lines).map(drop)
+    }
+
+    /// Steps through `range` by `unit`, joining pieces with no whitespace
+    /// between them into one word (nothing written together is spaced
+    /// apart, `user_name`) and starting a new line where a piece wraps.
+    /// `Some(false)`: stepping by characters ran out of time.
+    unsafe fn walk(&mut self, range: &IUIAutomationTextRange, unit: TextUnit, lines: &mut Vec<Line>) -> Option<bool> {
+        let exact = unit == TextUnit_Character;
+        let piece = range.Clone().ok()?;
+        piece.MoveEndpointByRange(TextPatternRangeEndpoint_End, &piece, TextPatternRangeEndpoint_Start).ok()?;
+        piece.ExpandToEnclosingUnit(unit).ok()?;
         let mut row: Vec<Word> = Vec::new();
         let mut spaced = false;
         loop {
+            if exact && Instant::now() >= self.exact_until {
+                return Some(false);
+            }
             if self.late() || self.words >= MAX_WORDS {
                 return None;
             }
-            let raw = range_text(&words);
+            let raw = range_text(&piece);
             let text = raw.trim();
-            let pieces = bounding_rects(&words);
-            if !text.is_empty() && !pieces.is_empty() {
-                if let Some(word) = self.word(text, union_of_first_row(&pieces), spaced || raw.starts_with(char::is_whitespace)) {
-                    let breaks = row.last().is_some_and(|last| word.rect[1] >= last.rect[3] - 1.0);
+            let rects = bounding_rects(&piece);
+            if !text.is_empty() && !rects.is_empty() {
+                let leading = raw.starts_with(char::is_whitespace);
+                if let Some(word) = self.word(text, union_of_first_row(&rects), spaced || leading, exact) {
+                    let breaks = row.last().is_some_and(|last| starts_new_line(last, &word));
                     if breaks {
                         lines.push(Line { words: std::mem::take(&mut row) });
                     }
                     match row.last_mut() {
-                        // No space in the source: one word, so nothing is
-                        // spaced apart that was written together (`user_name`).
-                        Some(last) if !word.spaced => {
-                            last.text.push_str(&word.text);
-                            last.rect = [
-                                last.rect[0].min(word.rect[0]),
-                                last.rect[1].min(word.rect[1]),
-                                last.rect[2].max(word.rect[2]),
-                                last.rect[3].max(word.rect[3]),
-                            ];
-                        }
+                        Some(last) if !word.spaced => join(last, word),
                         _ => row.push(word),
                     }
                 }
             }
-            spaced = raw.ends_with(char::is_whitespace);
-            if words.Move(TextUnit_Word, 1).ok()? == 0 {
+            spaced = raw.ends_with(char::is_whitespace) || (text.is_empty() && !raw.is_empty());
+            if piece.Move(unit, 1).ok()? == 0 {
                 break;
             }
-            let past = words.CompareEndpoints(TextPatternRangeEndpoint_Start, range, TextPatternRangeEndpoint_End).ok()?;
+            let past = piece.CompareEndpoints(TextPatternRangeEndpoint_Start, range, TextPatternRangeEndpoint_End).ok()?;
             if past >= 0 {
                 break;
             }
@@ -263,11 +311,13 @@ impl Reader {
         if !row.is_empty() {
             lines.push(Line { words: row });
         }
-        Some(())
+        Some(true)
     }
 
-    /// A word in image pixels, if its middle is inside the capture.
-    fn word(&mut self, text: &str, rect: [f64; 4], spaced: bool) -> Option<Word> {
+    /// A word in image pixels, if its middle is inside the capture. With
+    /// `exact`, `rect` is the program's own box for exactly these characters,
+    /// so their carets are known.
+    fn word(&mut self, text: &str, rect: [f64; 4], spaced: bool, exact: bool) -> Option<Word> {
         let screen = self.source.screen;
         let middle = ((rect[0] + rect[2]) / 2.0, (rect[1] + rect[3]) / 2.0);
         let inside = middle.0 >= f64::from(screen.left)
@@ -281,12 +331,41 @@ impl Reader {
         let (width, height) = (f64::from(screen.right - screen.left), f64::from(screen.bottom - screen.top));
         let x = |value: f64| (value - f64::from(screen.left)).clamp(0.0, width) as f32;
         let y = |value: f64| (value - f64::from(screen.top)).clamp(0.0, height) as f32;
-        Some(Word {
-            text: text.replace(['\r', '\n'], " "),
-            rect: [x(rect[0]), y(rect[1]), x(rect[2]), y(rect[3])],
-            spaced,
-            carets: Vec::new(),
-        })
+        let text = text.replace(['\r', '\n'], " ");
+        let rect = [x(rect[0]), y(rect[1]), x(rect[2]), y(rect[3])];
+        let carets = if exact {
+            // One unit is usually one character; a cluster shares its box evenly.
+            let count = text.chars().count().max(1);
+            (0..=count).map(|index| rect[0] + (rect[2] - rect[0]) * index as f32 / count as f32).collect()
+        } else {
+            Vec::new()
+        };
+        Some(Word { text, rect, spaced, carets })
+    }
+}
+
+/// `word` is on the next line: below `last`, or back left of where `last`
+/// starts (a wrapped line). Narrow letters right after a short word are not.
+fn starts_new_line(last: &Word, word: &Word) -> bool {
+    let height = last.rect[3] - last.rect[1];
+    word.rect[1] >= last.rect[3] - 1.0 || word.rect[0] < last.rect[0] - height * 0.5
+}
+
+/// `word` written right after `last`: one word.
+fn join(last: &mut Word, word: Word) {
+    let exact = last.carets.len() == last.text.chars().count() + 1 && !word.carets.is_empty();
+    last.text.push_str(&word.text);
+    last.rect = [
+        last.rect[0].min(word.rect[0]),
+        last.rect[1].min(word.rect[1]),
+        last.rect[2].max(word.rect[2]),
+        last.rect[3].max(word.rect[3]),
+    ];
+    if exact {
+        last.carets.pop();
+        last.carets.extend(word.carets);
+    } else {
+        last.carets.clear();
     }
 }
 
@@ -332,27 +411,60 @@ fn union_of_first_row(rects: &[[f64; 4]]) -> [f64; 4] {
     union(&row)
 }
 
-/// The innermost child window at `point` (screen), or `window` itself.
-unsafe fn deepest_child(window: HWND, point: POINT) -> HWND {
-    let mut parent = window;
-    for _ in 0..32 {
-        let mut local = point;
-        if ScreenToClient(parent, &mut local) == 0 {
-            break;
-        }
-        let child = ChildWindowFromPointEx(parent, local, CWP_SKIPINVISIBLE | CWP_SKIPTRANSPARENT);
+/// `window` and every visible window inside it at `point` (screen),
+/// smallest first, ending with `window`. Transparent ones count: a browser's
+/// page window can be one.
+unsafe fn windows_at(window: HWND, point: POINT) -> Vec<HWND> {
+    unsafe extern "system" fn collect(child: HWND, context: LPARAM) -> i32 {
+        let (point, found) = &mut *(context as *mut (POINT, Vec<(i64, HWND)>));
         let mut rect = RECT::default();
-        if child.is_null() || child == parent || GetWindowRect(child, &mut rect) == 0 {
-            break;
+        if IsWindowVisible(child) != 0
+            && GetWindowRect(child, &mut rect) != 0
+            && rect.left <= point.x
+            && point.x < rect.right
+            && rect.top <= point.y
+            && point.y < rect.bottom
+        {
+            found.push((i64::from(rect.right - rect.left) * i64::from(rect.bottom - rect.top), child));
         }
-        parent = child;
+        i32::from(found.len() < 64)
     }
-    parent
+    let mut search: (POINT, Vec<(i64, HWND)>) = (point, Vec::new());
+    EnumChildWindows(window, Some(collect), &mut search as *mut _ as LPARAM);
+    let mut found = search.1;
+    found.sort_by_key(|&(area, _)| area);
+    found.into_iter().map(|(_, child)| child).chain(std::iter::once(window)).collect()
+}
+
+/// An MSAA hit test at `point`: what makes Chromium expose the page.
+unsafe fn wake_page_tree(window: HWND, point: POINT) {
+    let mut raw = std::ptr::null_mut();
+    if AccessibleObjectFromWindow(AutomationHwnd(window as _), OBJID_CLIENT as u32, &IAccessible::IID, &mut raw).is_err() || raw.is_null() {
+        return;
+    }
+    let object = IAccessible::from_raw(raw);
+    let hit = object.accHitTest(point.x, point.y);
+    trace(|| format!("woke the page tree: hit test {}", hit.is_ok()));
+}
+
+unsafe fn class_name(window: HWND) -> String {
+    let mut class = [0u16; 64];
+    let length = GetClassNameW(window, class.as_mut_ptr(), class.len() as i32).max(0) as usize;
+    String::from_utf16_lossy(&class[..length])
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn narrow_letters_stay_on_their_line() {
+        let word = |text: &str, left: f32, right: f32, top: f32| Word { text: text.into(), rect: [left, top, right, top + 22.0], spaced: false, carets: Vec::new() };
+        // "Will it": the 't' after the short word 'i' ends before 'i' starts + half a line.
+        assert!(!starts_new_line(&word("i", 30.0, 34.0, 126.0), &word("t", 34.0, 39.0, 126.0)));
+        assert!(starts_new_line(&word("Will", 0.0, 30.0, 126.0), &word("it", 0.0, 9.0, 148.0)), "the next row");
+        assert!(starts_new_line(&word("window", 400.0, 460.0, 126.0), &word("here", 2.0, 30.0, 127.0)), "wrapped back to the left");
+    }
 
     #[test]
     fn a_wrapped_word_keeps_its_first_row() {
@@ -365,10 +477,10 @@ mod tests {
     fn words_outside_the_capture_are_left_out() {
         let source = Source { window: 0, screen: RECT { left: 100, top: 100, right: 300, bottom: 200 } };
         let mut reader = Reader::for_tests(source);
-        let word = reader.word("user_name", [120.0, 110.0, 200.0, 130.0], false).unwrap();
+        let word = reader.word("user_name", [120.0, 110.0, 200.0, 130.0], false, false).unwrap();
         assert_eq!(word.rect, [20.0, 10.0, 100.0, 30.0]);
-        assert!(reader.word("MAX_RETRY_COUNT", [310.0, 110.0, 400.0, 130.0], false).is_none());
-        assert!(reader.word("", [120.0, 110.0, 200.0, 130.0], false).is_none());
+        assert!(reader.word("MAX_RETRY_COUNT", [310.0, 110.0, 400.0, 130.0], false, false).is_none());
+        assert!(reader.word("", [120.0, 110.0, 200.0, 130.0], false, false).is_none());
     }
 
     impl Reader {
@@ -378,27 +490,78 @@ mod tests {
                 let automation: IUIAutomation = CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER).unwrap();
                 let cache = automation.CreateCacheRequest().unwrap();
                 let children = automation.CreateTrueCondition().unwrap();
-                Self { automation, cache, children, source, deadline: Instant::now() + BUDGET, words: 0 }
+                Self { automation, cache, children, source, deadline: Instant::now() + BUDGET, exact_until: Instant::now() + EXACT, words: 0 }
             }
         }
     }
 
-    /// Reads what is under the middle of the primary screen's top half (a
-    /// browser or editor put there first): `<test binary> element_text_live --ignored --nocapture`.
+    /// Reads the middle of a window whose title contains
+    /// `SNAPSHOT_ELEMENT_TITLE`, in the desktop session, and checks every
+    /// word's carets: `<test binary> element_text_live --ignored --nocapture`.
     #[test]
     #[ignore]
     fn element_text_live() {
-        use windows_sys::Win32::UI::WindowsAndMessaging::{GetAncestor, GetSystemMetrics, WindowFromPoint, GA_ROOT, SM_CXSCREEN, SM_CYSCREEN};
+        use windows_sys::Win32::{Foundation::LPARAM, UI::WindowsAndMessaging::{EnumWindows, GetWindowTextW, IsWindowVisible}};
+        let wanted = std::env::var("SNAPSHOT_ELEMENT_TITLE").expect("SNAPSHOT_ELEMENT_TITLE");
+        unsafe extern "system" fn find(window: HWND, context: LPARAM) -> i32 {
+            let (wanted, found) = &mut *(context as *mut (String, HWND));
+            let mut text = [0u16; 256];
+            let length = GetWindowTextW(window, text.as_mut_ptr(), 256).max(0) as usize;
+            if IsWindowVisible(window) != 0 && String::from_utf16_lossy(&text[..length]).contains(wanted.as_str()) {
+                *found = window;
+                return 0;
+            }
+            1
+        }
         unsafe {
-            let (width, height) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
-            let screen = RECT { left: width / 4, top: height / 6, right: width * 3 / 4, bottom: height / 2 };
-            let point = POINT { x: width / 2, y: height / 3 };
-            let window = GetAncestor(WindowFromPoint(point), GA_ROOT);
+            // As the app does at start, so window and element rectangles agree.
+            windows_sys::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(
+                windows_sys::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+            );
+            let mut search: (String, HWND) = (wanted, std::ptr::null_mut());
+            EnumWindows(Some(find), &mut search as *mut _ as LPARAM);
+            assert!(!search.1.is_null(), "no window titled {:?}", search.0);
+            let mut bounds = RECT::default();
+            GetWindowRect(search.1, &mut bounds);
+            let (width, height) = (bounds.right - bounds.left, bounds.bottom - bounds.top);
+            // Most of the window below its title and tool bars; the test text sits at the top.
+            let screen = RECT {
+                left: bounds.left + width * 3 / 100,
+                top: bounds.top + height * 12 / 100,
+                right: bounds.right - width * 3 / 100,
+                bottom: bounds.bottom - height * 3 / 100,
+            };
             let started = Instant::now();
-            let lines = read(Source { window: window as usize, screen });
-            println!("{:?}", started.elapsed());
-            for line in lines.unwrap_or_default() {
-                println!("{:?} {}", line.bounds(), crate::ocr::text(std::slice::from_ref(&line)));
+            let lines = read(Source { window: search.1 as usize, screen }).expect("the program offered no text");
+            println!("{} lines in {:?}", lines.len(), started.elapsed());
+            let mut exact = 0;
+            for line in &lines {
+                for word in &line.words {
+                    if word.carets.is_empty() {
+                        continue;
+                    }
+                    exact += 1;
+                    assert_eq!(word.carets.len(), word.text.chars().count() + 1, "a caret around every character of {:?}", word.text);
+                    assert!(word.carets.windows(2).all(|pair| pair[1] >= pair[0] - 0.5), "carets run left to right in {:?}: {:?}", word.text, word.carets);
+                    assert!((word.carets[0] - word.rect[0]).abs() <= 1.0, "the first caret is the word's left edge");
+                }
+                let [left, top, right, bottom] = line.bounds();
+                println!("[{left:.0},{top:.0} {right:.0},{bottom:.0}] {}", line.text());
+            }
+            // One row cut into pieces end to end would select and copy as separate lines.
+            for pair in lines.windows(2) {
+                let ([_, top, right, _], [left, next_top, _, _]) = (pair[0].bounds(), pair[1].bounds());
+                assert!(
+                    (top - next_top).abs() > 2.0 || (left - right).abs() > 2.0,
+                    "one row split: {:?} | {:?}",
+                    pair[0].text(),
+                    pair[1].text()
+                );
+            }
+            let words: usize = lines.iter().map(|line| line.words.len()).sum();
+            println!("{exact} of {words} words with exact carets");
+            if let Some(word) = lines.iter().flat_map(|line| &line.words).find(|word| !word.carets.is_empty()) {
+                println!("carets of {:?}: {:?}", word.text, word.carets);
             }
         }
     }

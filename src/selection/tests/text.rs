@@ -71,6 +71,7 @@ fn new_text_can_be_resized_before_typing_and_reopened_after_moving() {
         size_input: None,
         element_layers: Vec::new(),
         layer: None,
+        layer_note: None,
         picked: Vec::new(),
         pick_drag: None,
         search: None,
