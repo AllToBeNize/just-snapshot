@@ -176,7 +176,7 @@ unsafe fn compose(selection: &Selection, area: RECT, region: Option<HRGN>) {
         area.top,
         SRCCOPY,
     );
-    let rect = selection.rect;
+    let rect = selection.shown_rect();
     if let Some(visible) = intersect(rect, area) {
         BitBlt(
             dc,
@@ -266,14 +266,26 @@ unsafe fn compose(selection: &Selection, area: RECT, region: Option<HRGN>) {
             loupe.paint(dc, source, selection.canvas);
         }
     }
+    // The bars below fade together while the hide key is held: what lies
+    // under them is kept first and blended back over them.
+    let opacity = selection.chrome.opacity();
+    if opacity <= 0.0 {
+        SelectClipRgn(dc, null_mut());
+        return;
+    }
+    let under = (opacity < 1.0)
+        .then(|| keep_under(dc, &chrome_bounds(selection), area))
+        .flatten();
     if let Some(badge) = size_badge(rect, selection.desktop.bounds, selection.canvas)
         .filter(|badge| intersect(*badge, area).is_some())
     {
         let layer = selection.layer.as_ref().map(|pick| format!(" · 层 {}", pick.label())).unwrap_or_default();
+        // The size it is gliding to, not the frames on the way.
+        let target = selection.rect;
         let size = crate::wide(&format!(
             "{} × {} px{layer}",
-            rect.right - rect.left,
-            rect.bottom - rect.top
+            target.right - target.left,
+            target.bottom - target.top
         ));
         paint_size_badge(dc, badge, size.as_ptr());
     }
@@ -299,7 +311,32 @@ unsafe fn compose(selection: &Selection, area: RECT, region: Option<HRGN>) {
     {
         paint_tooltip(dc, bounds, label.as_ptr());
     }
+    if let Some((kept, at)) = under {
+        let blend = BLENDFUNCTION {
+            SourceConstantAlpha: ((1.0 - opacity) * 255.0).round() as u8,
+            ..Default::default()
+        };
+        let (width, height) = (at.right - at.left, at.bottom - at.top);
+        AlphaBlend(dc, at.left, at.top, width, height, kept.dc, 0, 0, width, height, blend);
+    }
     SelectClipRgn(dc, null_mut());
+}
+
+/// A copy of the back buffer under the bars, within `area`, and where it goes.
+unsafe fn keep_under(dc: HDC, bars: &[RECT], area: RECT) -> Option<(Surface, RECT)> {
+    let union = bars
+        .iter()
+        .filter_map(|bar| intersect(*bar, area))
+        .reduce(|a, b| RECT {
+            left: a.left.min(b.left),
+            top: a.top.min(b.top),
+            right: a.right.max(b.right),
+            bottom: a.bottom.max(b.bottom),
+        })?;
+    let (width, height) = (union.right - union.left, union.bottom - union.top);
+    let kept = Surface::new(dc, width, height).ok()?;
+    BitBlt(kept.dc, 0, 0, width, height, dc, union.left, union.top, SRCCOPY);
+    Some((kept, union))
 }
 
 /// The recording picker's frame: marker colors become a see-through inside

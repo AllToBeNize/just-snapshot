@@ -9,6 +9,7 @@ mod codes;
 mod credential;
 mod dialog;
 mod digest;
+mod element_text;
 mod gdiplus;
 mod gif_export;
 mod global_hotkey;

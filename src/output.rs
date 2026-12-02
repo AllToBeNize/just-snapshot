@@ -57,10 +57,11 @@ pub enum Target {
     Save,
     /// Pin on screen at the capture's screen position.
     Pin(RECT),
-    /// Pin, then recognize its text so it can be selected and copied.
-    TextPin(RECT),
+    /// Pin, then recognize its text so it can be selected and copied; the
+    /// program it came from is asked for the text first.
+    TextPin(RECT, Option<crate::element_text::Source>),
     /// Pin, recognize its text and show a translation beside it.
-    TranslatePin(RECT),
+    TranslatePin(RECT, Option<crate::element_text::Source>),
 }
 
 /// Delivers a capture. `Ok(true)` means it left Snapshot and the capture UI
@@ -83,13 +84,13 @@ pub unsafe fn deliver(window: HWND, image: &Image, target: Target) -> Result<boo
                 None => Ok(false),
             }
         }
-        Target::Pin(screen) | Target::TextPin(screen) | Target::TranslatePin(screen) => {
-            let mode = match target {
-                Target::TextPin(_) => pinned::Mode::Text,
-                Target::TranslatePin(_) => pinned::Mode::Translate,
-                _ => pinned::Mode::Plain,
+        Target::Pin(screen) | Target::TextPin(screen, _) | Target::TranslatePin(screen, _) => {
+            let (mode, element) = match target {
+                Target::TextPin(_, element) => (pinned::Mode::Text, element),
+                Target::TranslatePin(_, element) => (pinned::Mode::Translate, element),
+                _ => (pinned::Mode::Plain, None),
             };
-            pinned::open(image.clone(), screen, mode)
+            pinned::open(image.clone(), screen, mode, element)
                 .map(|()| true)
                 .map_err(|error| error.to_string())
         }
@@ -97,7 +98,7 @@ pub unsafe fn deliver(window: HWND, image: &Image, target: Target) -> Result<boo
     let delivered = result.map_err(|error| match target {
         Target::Copy => format!("无法复制到剪贴板。\n{error}"),
         Target::Save => format!("无法保存图片。\n{error}"),
-        Target::Pin(_) | Target::TextPin(_) | Target::TranslatePin(_) => format!("无法贴图。\n{error}"),
+        Target::Pin(_) | Target::TextPin(..) | Target::TranslatePin(..) => format!("无法贴图。\n{error}"),
     })?;
     if delivered && config.auto_save && !matches!(target, Target::Save) {
         let failure = if matches!(target, Target::Copy) {
