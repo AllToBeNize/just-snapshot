@@ -2,19 +2,68 @@
 //! the selection or the selected shape with the arrow keys.
 
 use super::*;
+use windows::Win32::System::Ole::CF_UNICODETEXT;
+use windows_sys::Win32::{
+    System::{
+        DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard},
+        Memory::{GlobalLock, GlobalSize, GlobalUnlock},
+    },
+    UI::{
+        Controls::{EM_REPLACESEL, EM_SETLIMITTEXT},
+        Input::{
+            Ime::ImmAssociateContext,
+            KeyboardAndMouse::{VK_INSERT, VK_SHIFT, VK_TAB},
+        },
+    },
+};
 
-/// Posted by the size box: `wparam` is 1 to apply, 0 to cancel.
+/// Posted by either size field: `wparam` is 1 to apply, 0 to cancel.
 pub(super) const SIZE_DONE: u32 = WM_APP + 9;
+const MAX_DIGITS: usize = 10;
+const SIZE_SUBCLASS: usize = 2;
 
-/// "800 600", "800x600", "800×600", "800*600": the first two numbers.
-pub(super) fn parse_size(text: &str) -> Option<(i32, i32)> {
-    let mut numbers = text
-        .split(|c: char| !c.is_ascii_digit())
-        .filter(|part| !part.is_empty())
-        .map(|part| part.parse::<i32>().ok());
-    let width = numbers.next()??;
-    let height = numbers.next()??;
-    (width > 0 && height > 0).then_some((width, height))
+#[derive(Clone, Copy)]
+pub(super) struct SizeInput {
+    pub bounds: RECT,
+    pub fields: [HWND; 2],
+    pub field_bounds: [RECT; 2],
+    separator: RECT,
+    unit: RECT,
+}
+
+impl SizeInput {
+    unsafe fn layout(bounds: RECT, canvas: RECT) -> Self {
+        let digits = (canvas.right - canvas.left).max(canvas.bottom - canvas.top).to_string().len().max(4);
+        let separator = size_badge_width(&crate::wide(" × "));
+        let unit = size_badge_width(&crate::wide(" px"));
+        let field = (size_badge_width(&crate::wide(&"0".repeat(digits))) + 6)
+            .min((bounds.right - bounds.left - separator - unit) / 2);
+        let left = bounds.left + (bounds.right - bounds.left - (2 * field + separator + unit)) / 2;
+        let span = |left, width| RECT { left, right: left + width, ..bounds };
+        Self {
+            bounds,
+            fields: [null_mut(); 2],
+            field_bounds: [span(left, field), span(left + field + separator, field)],
+            separator: span(left + field, separator),
+            unit: span(left + 2 * field + separator, unit),
+        }
+    }
+
+    pub unsafe fn paint(self, dc: HDC) {
+        let (background, _) = crate::theme::palette().size_badge;
+        SetDCBrushColor(dc, background);
+        FillRect(dc, &self.bounds, GetStockObject(DC_BRUSH));
+        paint_size_badge(dc, self.separator, w!("×"));
+        paint_size_badge(dc, self.unit, w!(" px"));
+    }
+}
+
+pub(super) fn parse_dimension(text: &str) -> Option<i32> {
+    if !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let value = text.parse::<i32>().ok()?;
+    (value > 0).then_some(value)
 }
 
 /// `rect` resized to `width`×`height` from its top-left corner, shifted back
@@ -27,51 +76,117 @@ pub(super) fn sized(rect: RECT, width: i32, height: i32, canvas: RECT) -> RECT {
     RECT { left, top, right: left + width, bottom: top + height }
 }
 
-/// A click on the size badge turns it into a box for typing the size.
+pub(super) unsafe fn editable_size_badge(selection: &Selection) -> Option<RECT> {
+    if selection.automatic || selection.chrome.hidden || selection.drag.is_some() || selection.editor.is_some() {
+        return None;
+    }
+    size_badge(selection.rect, selection.desktop.bounds, selection.canvas)
+}
+
+/// A click on the size badge edits its label in place.
 pub(super) unsafe fn begin_size_input(window: HWND, point: POINT) -> bool {
-    let badge = SESSION.with_borrow(|session| {
+    let target = SESSION.with_borrow(|session| {
         let selection = session.as_ref()?;
-        if selection.automatic || selection.size_input.is_some() || selection.editor.is_some() {
-            return None;
-        }
-        let badge = size_badge(selection.rect, selection.desktop.bounds, selection.canvas)?;
-        let rect = selection.rect;
-        contains(badge, point).then_some((badge, rect))
+        let badge = editable_size_badge(selection)?;
+        contains(badge, point).then_some((badge, selection.rect, selection.canvas))
     });
-    let Some((badge, rect)) = badge else {
+    let Some((badge, rect, canvas)) = target else {
         return false;
     };
-    let text = crate::wide(&format!("{} × {}", rect.right - rect.left, rect.bottom - rect.top));
+    let mut input = SizeInput::layout(badge, canvas);
+    let dimensions = [rect.right - rect.left, rect.bottom - rect.top];
+    for (index, value) in dimensions.into_iter().enumerate() {
+        let Some(field) = create_size_field(window, input.field_bounds[index], value) else {
+            for field in input.fields.into_iter().filter(|field| !field.is_null()) {
+                destroy_size_field(field);
+            }
+            return false;
+        };
+        input.fields[index] = field;
+    }
+    SESSION.with_borrow_mut(|session| session.as_mut().unwrap().size_input = Some(input));
+    for field in input.fields {
+        ShowWindow(field, SW_SHOW);
+    }
+    let divider = (input.separator.left + input.separator.right) / 2;
+    focus_size_field(input.fields[usize::from(point.x >= divider)]);
+    SetCursor(LoadCursorW(null_mut(), IDC_IBEAM));
+    hide_loupe(window);
+    invalidate(window, &badge, 0);
+    true
+}
+
+unsafe fn create_size_field(window: HWND, bounds: RECT, value: i32) -> Option<HWND> {
+    let text = crate::wide(&value.to_string());
     let input = CreateWindowExW(
         0,
         w!("EDIT"),
         text.as_ptr(),
-        WS_CHILD | WS_VISIBLE | WS_BORDER | ES_CENTER as u32 | ES_AUTOHSCROLL as u32,
-        badge.left,
-        badge.top,
-        badge.right - badge.left,
-        badge.bottom - badge.top,
+        WS_CHILD | ES_CENTER as u32 | ES_AUTOHSCROLL as u32 | ES_NUMBER as u32,
+        bounds.left,
+        bounds.top,
+        bounds.right - bounds.left,
+        bounds.bottom - bounds.top,
         window,
         null_mut(),
         GetModuleHandleW(null()),
         null(),
     );
-    if input.is_null() || SetWindowSubclass(input, Some(size_proc), 2, window as usize) == 0 {
-        if !input.is_null() {
-            DestroyWindow(input);
-        }
-        return false;
+    if input.is_null() {
+        return None;
     }
-    SESSION.with_borrow_mut(|session| {
-        if let Some(selection) = session.as_mut() {
-            selection.size_input = Some(input);
-        }
-    });
-    SendMessageW(input, WM_SETFONT, typography::font(typography::TextStyle::HintDescription) as usize, 1);
+    if SetWindowSubclass(input, Some(size_proc), SIZE_SUBCLASS, window as usize) == 0 {
+        DestroyWindow(input);
+        return None;
+    }
+    ImmAssociateContext(input, null_mut());
+    SendMessageW(input, WM_SETFONT, typography::font(typography::TextStyle::Dimensions) as usize, 0);
+    SendMessageW(input, EM_SETLIMITTEXT, MAX_DIGITS, 0);
+    Some(input)
+}
+
+unsafe fn destroy_size_field(input: HWND) {
+    RemoveWindowSubclass(input, Some(size_proc), SIZE_SUBCLASS);
+    DestroyWindow(input);
+}
+
+unsafe fn focus_size_field(input: HWND) {
     SetFocus(input);
     SendMessageW(input, EM_SETSEL, 0, -1);
-    hide_loupe(window);
-    true
+}
+
+pub(super) fn valid_size_paste(text: &[u16]) -> bool {
+    let Some(end) = text.iter().position(|&unit| unit == 0) else {
+        return false;
+    };
+    (1..=MAX_DIGITS).contains(&end) && text[..end].iter().all(|&unit| matches!(unit, 0x30..=0x39))
+}
+
+unsafe fn paste_size_field(input: HWND) {
+    if OpenClipboard(input) == 0 {
+        return;
+    }
+    let handle = GetClipboardData(u32::from(CF_UNICODETEXT.0));
+    let mut digits = [0u16; MAX_DIGITS + 1];
+    let mut valid = false;
+    if !handle.is_null() {
+        let data = GlobalLock(handle).cast::<u16>();
+        if !data.is_null() {
+            let units = (GlobalSize(handle) / size_of::<u16>()).min(digits.len());
+            for (index, digit) in digits[..units].iter_mut().enumerate() {
+                *digit = data.add(index).read();
+                if *digit == 0 {
+                    break;
+                }
+            }
+            valid = valid_size_paste(&digits[..units]);
+            GlobalUnlock(handle);
+        }
+    }
+    CloseClipboard();
+    if valid {
+        SendMessageW(input, EM_REPLACESEL, 1, digits.as_ptr() as LPARAM);
+    }
 }
 
 unsafe extern "system" fn size_proc(
@@ -84,6 +199,10 @@ unsafe extern "system" fn size_proc(
 ) -> LRESULT {
     let parent = parent as HWND;
     match message {
+        WM_SETCURSOR => {
+            SetCursor(LoadCursorW(null_mut(), IDC_IBEAM));
+            return 1;
+        }
         WM_KEYDOWN if wparam == VK_RETURN as usize => {
             PostMessageW(parent, SIZE_DONE, 1, input as LPARAM);
             return 0;
@@ -92,47 +211,78 @@ unsafe extern "system" fn size_proc(
             PostMessageW(parent, SIZE_DONE, 0, input as LPARAM);
             return 0;
         }
-        // Enter and Esc would beep as characters.
-        WM_CHAR if wparam == 13 || wparam == 27 => return 0,
-        WM_KILLFOCUS => {
-            PostMessageW(parent, SIZE_DONE, 0, input as LPARAM);
+        WM_KEYDOWN if wparam == VK_TAB as usize => {
+            if let Some(fields) = SESSION.with_borrow(|session| Some(session.as_ref()?.size_input?.fields)) {
+                focus_size_field(fields[usize::from(fields[0] == input)]);
+            }
+            return 0;
+        }
+        WM_KEYDOWN if wparam == VK_INSERT as usize && GetKeyState(VK_SHIFT as i32) < 0 => {
+            paste_size_field(input);
+            return 0;
+        }
+        WM_KEYDOWN if wparam == b'V' as usize && GetKeyState(VK_CONTROL as i32) < 0 => return 0,
+        // The translated Ctrl+V character and the context menu paste through the same check.
+        WM_PASTE | WM_CHAR if message == WM_PASTE || wparam == 0x16 => {
+            paste_size_field(input);
+            return 0;
+        }
+        WM_CHAR if matches!(wparam, 9 | 13 | 27) => return 0,
+        WM_KILLFOCUS if !is_size_field(wparam as HWND) => {
+            PostMessageW(parent, SIZE_DONE, 1, input as LPARAM);
         }
         _ => {}
     }
     DefSubclassProc(input, message, wparam, lparam)
 }
 
+pub(super) fn is_size_field(window: HWND) -> bool {
+    SESSION.with_borrow(|session| {
+        session.as_ref().and_then(|selection| selection.size_input).is_some_and(|input| input.fields.contains(&window))
+    })
+}
+
+/// Clicks on the fixed text leave the fields open; clicks outside apply both dimensions.
+pub(super) unsafe fn size_input_click(window: HWND, point: POINT) -> bool {
+    let input = SESSION.with_borrow(|session| session.as_ref()?.size_input);
+    if let Some(input) = input {
+        if !contains(input.bounds, point) {
+            finish_size_input(window, input.fields[0], true);
+        }
+    }
+    input.is_some()
+}
+
 /// Closes the size box, applying what was typed when `apply` is set.
-pub(super) unsafe fn finish_size_input(window: HWND, input: HWND, apply: bool) {
+pub(super) unsafe fn finish_size_input(window: HWND, field: HWND, apply: bool) {
     let current = SESSION.with_borrow_mut(|session| {
         let selection = session.as_mut()?;
-        (selection.size_input == Some(input)).then(|| selection.size_input.take())
+        if !selection.size_input?.fields.contains(&field) {
+            return None;
+        }
+        selection.size_input.take()
     });
-    if current.is_none() {
-        return;
-    }
-    let typed = apply.then(|| String::from_utf16_lossy(&read_editor_text(input)));
-    DestroyWindow(input);
-    SetFocus(window);
-    let Some(text) = typed else {
-        invalidate_badge(window);
+    let Some(input) = current else {
         return;
     };
-    let Some((width, height)) = parse_size(&text) else {
-        show_error(window, &format!("请按「宽 × 高」输入尺寸，例如 800 × 600。\n收到的是：{text}"));
+    let typed = apply.then(|| input.fields.map(|field| String::from_utf16_lossy(&read_editor_text(field))));
+    let focused = input.fields.contains(&GetFocus());
+    for field in input.fields {
+        destroy_size_field(field);
+    }
+    if focused {
+        SetFocus(window);
+    }
+    invalidate(window, &input.bounds, 0);
+    let Some([width, height]) = typed else {
+        return;
+    };
+    let (Some(width), Some(height)) = (parse_dimension(&width), parse_dimension(&height)) else {
+        show_error(window, "宽度和高度都必须是大于 0 的整数。");
         return;
     };
     set_region(window, |rect, canvas| sized(rect, width, height, canvas), true);
-}
-
-unsafe fn invalidate_badge(window: HWND) {
-    let badge = SESSION.with_borrow(|session| {
-        let selection = session.as_ref()?;
-        size_badge(selection.rect, selection.desktop.bounds, selection.canvas)
-    });
-    if let Some(badge) = badge {
-        invalidate(window, &badge, 0);
-    }
+    update_cursor_at_pointer(window);
 }
 
 /// Changes the locked selection; `record` makes it an undo step.
