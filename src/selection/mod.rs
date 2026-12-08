@@ -163,6 +163,7 @@ enum Start {
 }
 
 struct Selection {
+    window: HWND,
     desktop: Desktop,
     dimmed: Surface,
     back_buffer: Surface,
@@ -407,7 +408,7 @@ struct Drag {
     locked: bool,
     kind: DragKind,
     started: bool,
-    copy_on_click: bool,
+    confirm_on_click: bool,
 }
 
 pub unsafe fn register(instance: HINSTANCE) -> io::Result<()> {
@@ -433,8 +434,17 @@ pub unsafe fn reopen(instance: HINSTANCE, region: RECT) -> io::Result<()> {
     open_selection(instance, Start::Region(region))
 }
 
-/// Opens the overlay to pick an area to record; its toolbar starts the recording.
-pub unsafe fn open_record(instance: HINSTANCE) -> io::Result<()> {
+/// Opens the recording picker, or confirms the area already selected in it.
+pub unsafe fn pick_or_start_record(instance: HINSTANCE) -> io::Result<()> {
+    let picker = SESSION.with_borrow(|session| {
+        let selection = session.as_ref()?;
+        selection.record.is_some().then_some(selection.window)
+    });
+    if let Some(window) = picker {
+        settle_glide(window);
+        command(window, Action::Record);
+        return Ok(());
+    }
     open_selection(instance, Start::Record)
 }
 
@@ -588,6 +598,7 @@ unsafe fn open_selection(instance: HINSTANCE, start: Start) -> io::Result<()> {
         LIVE_DIRTY.set(None);
     }
     SESSION.replace(Some(Selection {
+        window,
         desktop,
         dimmed,
         back_buffer,
@@ -786,7 +797,7 @@ unsafe fn handle_message(window: HWND, message: u32, wparam: WPARAM, lparam: LPA
                             hit_drag(selection.rect, selection.canvas, point)
                         },
                         started: false,
-                        copy_on_click: message == WM_LBUTTONDBLCLK,
+                        confirm_on_click: message == WM_LBUTTONDBLCLK,
                     });
                 }
             });
@@ -956,6 +967,7 @@ unsafe fn handle_message(window: HWND, message: u32, wparam: WPARAM, lparam: LPA
         WM_KEYDOWN | WM_SYSKEYDOWN => {
             let key = wparam as u32;
             let modifiers = hotkey::modifiers();
+            let shortcut = Shortcut { modifiers, key };
             if key == HIDE_KEY && modifiers == 0 {
                 hide_chrome(window, true);
             } else if key == u32::from(VK_ESCAPE) && modifiers == 0 {
@@ -973,18 +985,15 @@ unsafe fn handle_message(window: HWND, message: u32, wparam: WPARAM, lparam: LPA
             {
                 // Mouse software often sends the side buttons as Alt+←/→.
             } else if nudge(window, key, modifiers, lparam & (1 << 30) != 0) {
-            } else if hotkey::current().resolve(Shortcut { modifiers, key }) == Some(Binding::ShowPointer) {
+            } else if hotkey::current().resolve(shortcut) == Some(Binding::ShowPointer) {
                 if lparam & (1 << 30) == 0 {
                     toggle_pointer(window);
                 }
-            } else if hotkey::current().resolve(Shortcut { modifiers, key }) == Some(Binding::ShowHints) {
+            } else if hotkey::current().resolve(shortcut) == Some(Binding::ShowHints) {
                 if lparam & (1 << 30) == 0 {
                     toggle_hints(window);
                 }
-            } else if let Some(action) = hotkey::current()
-                .resolve(Shortcut { modifiers, key })
-                .and_then(Action::from_binding)
-            {
+            } else if let Some(action) = hotkey::current().resolve(shortcut).and_then(Action::from_binding) {
                 if lparam & (1 << 30) == 0 {
                     command(window, action);
                 }

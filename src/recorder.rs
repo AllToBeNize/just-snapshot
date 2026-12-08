@@ -49,7 +49,7 @@ use windows_sys::Win32::{
     },
 };
 
-use crate::capture::Surface;
+use crate::{capture::Surface, selection_geometry::intersect};
 
 const SAMPLE_RATE: u32 = 48_000;
 /// 100-ns units per second, Media Foundation's time base.
@@ -357,8 +357,6 @@ struct Scaler {
     processor: ID3D11VideoProcessor,
     input: ID3D11VideoProcessorInputView,
     output: ID3D11VideoProcessorOutputView,
-    /// The area cut out of the desktop, the processor's input.
-    crop: ID3D11Texture2D,
     scaled: ID3D11Texture2D,
 }
 
@@ -381,7 +379,13 @@ unsafe fn texture(device: &ID3D11Device, width: u32, height: u32, staging: bool)
 }
 
 impl Scaler {
-    unsafe fn new(device: &ID3D11Device, context: &ID3D11DeviceContext, from: (u32, u32), to: (u32, u32)) -> Option<Self> {
+    unsafe fn new(
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        crop: &ID3D11Texture2D,
+        from: (u32, u32),
+        to: (u32, u32),
+    ) -> Option<Self> {
         let video_device = device.cast::<ID3D11VideoDevice>().ok()?;
         let video = context.cast::<ID3D11VideoContext>().ok()?;
         let rate = DXGI_RATIONAL { Numerator: 60, Denominator: 1 };
@@ -397,7 +401,6 @@ impl Scaler {
         };
         let enumerator = video_device.CreateVideoProcessorEnumerator(&content).ok()?;
         let processor = video_device.CreateVideoProcessor(&enumerator, 0).ok()?;
-        let crop = texture(device, from.0, from.1, false)?;
         let scaled = texture(device, to.0, to.1, false)?;
         let input_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
             FourCC: 0,
@@ -405,14 +408,14 @@ impl Scaler {
             Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_VPIV { MipSlice: 0, ArraySlice: 0 } },
         };
         let mut input = None;
-        video_device.CreateVideoProcessorInputView(&crop, &enumerator, &input_desc, Some(&mut input)).ok()?;
+        video_device.CreateVideoProcessorInputView(crop, &enumerator, &input_desc, Some(&mut input)).ok()?;
         let output_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
             ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
             Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 } },
         };
         let mut output = None;
         video_device.CreateVideoProcessorOutputView(&scaled, &enumerator, &output_desc, Some(&mut output)).ok()?;
-        Some(Self { video, processor, input: input?, output: output?, crop, scaled })
+        Some(Self { video, processor, input: input?, output: output?, scaled })
     }
 
     unsafe fn run(&self) -> bool {
@@ -429,22 +432,87 @@ impl Scaler {
     }
 }
 
-/// Copies the screen through the GPU (DXGI desktop duplication): a few
-/// milliseconds a frame where GDI takes twenty. Readback is double-buffered,
-/// so the CPU never waits for the copy it just asked for, and scaling
-/// happens on the GPU. Only for an area inside one unrotated monitor;
-/// anything else, or a lost duplication, falls back to GDI.
+/// The part of one display that lands in the recorded area, in each texture's coordinates.
+struct DisplaySlice {
+    source: D3D11_BOX,
+    destination: (u32, u32),
+}
+
+impl DisplaySlice {
+    fn new(area: RECT, display: RECT) -> Option<Self> {
+        let visible = intersect(area, display)?;
+        Some(Self {
+            source: D3D11_BOX {
+                left: (visible.left - display.left) as u32,
+                top: (visible.top - display.top) as u32,
+                front: 0,
+                right: (visible.right - display.left) as u32,
+                bottom: (visible.bottom - display.top) as u32,
+                back: 1,
+            },
+            destination: ((visible.left - area.left) as u32, (visible.top - area.top) as u32),
+        })
+    }
+
+    fn fills(&self, width: u32, height: u32) -> bool {
+        self.destination == (0, 0)
+            && self.source.right - self.source.left == width
+            && self.source.bottom - self.source.top == height
+    }
+
+    unsafe fn copy(&self, context: &ID3D11DeviceContext, source: &ID3D11Texture2D, target: &ID3D11Texture2D) {
+        let (x, y) = self.destination;
+        context.CopySubresourceRegion(target, 0, x, y, 0, source, 0, Some(&self.source));
+    }
+}
+
+struct DisplayDuplication {
+    output: IDXGIOutputDuplication,
+    slice: DisplaySlice,
+    ready: bool,
+}
+
+impl DisplayDuplication {
+    /// `Some(false)` keeps the previous pixels for this display when it has no update.
+    unsafe fn update(&mut self, context: &ID3D11DeviceContext, target: &ID3D11Texture2D) -> Option<bool> {
+        let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
+        let mut resource = None;
+        match self.output.AcquireNextFrame(0, &mut info, &mut resource) {
+            Ok(()) => {
+                let texture = resource.and_then(|resource| resource.cast::<ID3D11Texture2D>().ok());
+                if let Some(texture) = &texture {
+                    self.slice.copy(context, texture, target);
+                }
+                self.output.ReleaseFrame().ok()?;
+                self.ready = texture.is_some();
+                self.ready.then_some(true)
+            }
+            Err(error) if error.code() == DXGI_ERROR_WAIT_TIMEOUT => Some(false),
+            Err(_) => None,
+        }
+    }
+}
+
+unsafe fn clear_composition(device: &ID3D11Device, context: &ID3D11DeviceContext, texture: &ID3D11Texture2D) -> Option<()> {
+    let mut view = None;
+    device.CreateRenderTargetView(texture, None, Some(&mut view)).ok()?;
+    context.ClearRenderTargetView(&view?, &[0.0, 0.0, 0.0, 1.0]);
+    Some(())
+}
+
+/// Composes the requested area on the GPU from the unrotated displays on one
+/// adapter. A single unscaled display still copies straight to readback.
+/// Readback is double-buffered. Unsupported or lost outputs fall back to GDI.
 struct Duplicator {
     context: ID3D11DeviceContext,
-    duplication: IDXGIOutputDuplication,
+    displays: Vec<DisplayDuplication>,
+    /// Persistent so a display without a new frame keeps its pixels and gaps stay black.
+    composition: Option<ID3D11Texture2D>,
     scaler: Option<Scaler>,
     /// Two readback textures at the video size, used in turn.
     staging: [ID3D11Texture2D; 2],
     /// The slot holding the newest copy.
     latest: Option<usize>,
-    /// The area's corner inside its monitor, and its size.
-    origin: (u32, u32),
-    area: (u32, u32),
     size: (u32, u32),
 }
 
@@ -466,85 +534,97 @@ impl Duplicator {
         .ok()?;
         let (device, context) = (device?, context?);
         let adapter = device.cast::<IDXGIDevice>().ok()?.GetAdapter().ok()?;
-        let (output, bounds) = (0..)
-            .map_while(|index| adapter.EnumOutputs(index).ok())
-            .find_map(|output| {
-                let desc = output.GetDesc().ok()?;
-                let bounds = desc.DesktopCoordinates;
-                let inside = area.left >= bounds.left && area.top >= bounds.top && area.right <= bounds.right && area.bottom <= bounds.bottom;
-                (inside && desc.Rotation.0 <= 1).then_some((output, bounds))
-            })?;
-        let duplication = output.cast::<IDXGIOutput1>().ok()?.DuplicateOutput(&device).ok()?;
+        // The adapter's outputs alone cannot tell us about a display on another adapter.
+        let mut remaining: Vec<_> = crate::targets::monitors().into_iter()
+            .filter(|&bounds| intersect(area, bounds).is_some())
+            .collect();
+        let mut displays = Vec::with_capacity(remaining.len());
+        for output in (0..).map_while(|index| adapter.EnumOutputs(index).ok()) {
+            let Ok(desc) = output.GetDesc() else { continue };
+            if !desc.AttachedToDesktop.as_bool() {
+                continue;
+            }
+            let rect = desc.DesktopCoordinates;
+            let bounds = RECT { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom };
+            let count = remaining.len();
+            remaining.retain(|monitor| EqualRect(monitor, &bounds) == 0);
+            if count == remaining.len() {
+                continue;
+            }
+            if desc.Rotation.0 > 1 {
+                return None;
+            }
+            displays.push(DisplayDuplication {
+                output: output.cast::<IDXGIOutput1>().ok()?.DuplicateOutput(&device).ok()?,
+                slice: DisplaySlice::new(area, bounds)?,
+                ready: false,
+            });
+            if remaining.is_empty() {
+                break;
+            }
+        }
+        if displays.is_empty() || !remaining.is_empty() {
+            return None;
+        }
         let area_size = ((area.right - area.left) as u32, (area.bottom - area.top) as u32);
         let size = (width as u32, height as u32);
-        let scaler = if area_size == size { None } else { Some(Scaler::new(&device, &context, area_size, size)?) };
+        let direct = area_size == size && displays.len() == 1 && displays[0].slice.fills(size.0, size.1);
+        let composition = if direct {
+            None
+        } else {
+            let surface = texture(&device, area_size.0, area_size.1, false)?;
+            clear_composition(&device, &context, &surface)?;
+            Some(surface)
+        };
+        let scaler = if area_size == size {
+            None
+        } else {
+            Some(Scaler::new(&device, &context, composition.as_ref()?, area_size, size)?)
+        };
         Some(Self {
             context,
-            duplication,
+            displays,
+            composition,
             scaler,
             staging: [texture(&device, size.0, size.1, true)?, texture(&device, size.0, size.1, true)?],
             latest: None,
-            origin: ((area.left - bounds.left) as u32, (area.top - bounds.top) as u32),
-            area: area_size,
             size,
         })
     }
 
-    /// Copies the newest finished frame into `target` (a bitmap the video's
-    /// size). False when duplication stopped working (a desktop switch, a mode change).
-    unsafe fn grab_into(&mut self, target: &Surface) -> bool {
-        let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
-        let mut resource = None;
-        // The first frame may take a moment; after that an unchanged screen reuses the last copy.
-        let wait = if self.latest.is_some() { 0 } else { 100 };
-        let read = match self.duplication.AcquireNextFrame(wait, &mut info, &mut resource) {
-            Ok(()) => {
-                let write = self.latest.map_or(0, |latest| 1 - latest);
-                let region = D3D11_BOX {
-                    left: self.origin.0,
-                    top: self.origin.1,
-                    front: 0,
-                    right: self.origin.0 + self.area.0,
-                    bottom: self.origin.1 + self.area.1,
-                    back: 1,
-                };
-                let copied = resource.and_then(|resource| resource.cast::<ID3D11Texture2D>().ok()).is_some_and(|desktop| {
-                    match &self.scaler {
-                        Some(scaler) => {
-                            self.context.CopySubresourceRegion(&scaler.crop, 0, 0, 0, 0, &desktop, 0, Some(&region));
-                            scaler.run() && {
-                                self.context.CopyResource(&self.staging[write], &scaler.scaled);
-                                true
-                            }
-                        }
-                        None => {
-                            self.context.CopySubresourceRegion(&self.staging[write], 0, 0, 0, 0, &desktop, 0, Some(&region));
-                            true
-                        }
-                    }
-                });
-                let _ = self.duplication.ReleaseFrame();
-                if !copied {
-                    return false;
+    /// `Some(true)` copied a frame, `Some(false)` is waiting for the initial
+    /// pixels, and `None` means the duplication needs to be recreated.
+    unsafe fn grab_into(&mut self, target: &Surface) -> Option<bool> {
+        let write = self.latest.map_or(0, |latest| 1 - latest);
+        let destination = self.composition.as_ref().unwrap_or(&self.staging[write]);
+        let mut updated = false;
+        for display in &mut self.displays {
+            updated |= display.update(&self.context, destination)?;
+        }
+        if self.latest.is_none() && self.displays.iter().any(|display| !display.ready) {
+            return Some(false);
+        }
+        let read = if updated {
+            if let Some(scaler) = &self.scaler {
+                if !scaler.run() {
+                    return None;
                 }
-                // Read the copy made a frame ago; it is finished, so mapping does not stall.
-                let read = self.latest.unwrap_or(write);
-                self.latest = Some(write);
-                read
+                self.context.CopyResource(&self.staging[write], &scaler.scaled);
+            } else if let Some(composition) = &self.composition {
+                self.context.CopyResource(&self.staging[write], composition);
             }
-            Err(error) if error.code() == DXGI_ERROR_WAIT_TIMEOUT => match self.latest {
-                Some(latest) => latest,
-                None => return false,
-            },
-            Err(_) => return false,
+            // Map the previous readback while this one is still in flight.
+            let read = self.latest.unwrap_or(write);
+            self.latest = Some(write);
+            read
+        } else {
+            self.latest?
         };
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-        if self.context.Map(&self.staging[read], 0, D3D11_MAP_READ, 0, Some(&mut mapped)).is_err() {
-            return false;
-        }
+        self.context.Map(&self.staging[read], 0, D3D11_MAP_READ, 0, Some(&mut mapped)).ok()?;
         target.write_rows(mapped.pData as *const u8, mapped.RowPitch as usize, self.size.0 as usize, self.size.1 as usize);
         self.context.Unmap(&self.staging[read], 0);
-        true
+        Some(true)
     }
 }
 
@@ -580,19 +660,20 @@ impl Grabber {
     }
 
     unsafe fn grab(&mut self) -> &[u8] {
-        let duplicated = match &mut self.duplicator {
-            Some(duplicator) => duplicator.grab_into(&self.frame),
-            None => false,
-        };
-        if !duplicated {
-            if self.duplicator.take().is_some() || self.retry.is_none() {
-                self.retry = Some(Instant::now());
+        match self.duplicator.as_mut().and_then(|duplicator| duplicator.grab_into(&self.frame)) {
+            Some(true) => {}
+            // Until each display contributes its first frame, capture the whole area through GDI.
+            Some(false) => self.grab_gdi(),
+            None => {
+                if self.duplicator.take().is_some() || self.retry.is_none() {
+                    self.retry = Some(Instant::now());
+                }
+                if self.retry.is_some_and(|since| since.elapsed() > Duration::from_secs(1)) && interactive() {
+                    self.duplicator = Duplicator::new(self.area, self.width, self.height);
+                    self.retry = Some(Instant::now());
+                }
+                self.grab_gdi();
             }
-            if self.retry.is_some_and(|since| since.elapsed() > Duration::from_secs(1)) && interactive() {
-                self.duplicator = Duplicator::new(self.area, self.width, self.height);
-                self.retry = Some(Instant::now());
-            }
-            self.grab_gdi();
         }
         if self.cursor {
             self.draw_cursor();
@@ -852,6 +933,7 @@ unsafe fn record_started(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP;
 
     #[test]
     fn video_sizes_are_even_and_fit_the_encoder() {
@@ -862,6 +944,72 @@ mod tests {
         assert_eq!(video_size(2560, 1440, Quality::P720), (1280, 720));
         assert_eq!(video_size(1080, 1920, Quality::P720), (720, 1280), "portrait keeps its shape");
         assert_eq!(video_size(800, 600, Quality::P1080), (800, 600), "never scaled up");
+    }
+
+    #[test]
+    fn display_composition_crops_each_display_and_keeps_unupdated_pixels() {
+        unsafe {
+            let mut device = None;
+            let mut context = None;
+            D3D11CreateDevice(None, D3D_DRIVER_TYPE_WARP, HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT, None, D3D11_SDK_VERSION,
+                Some(&mut device), None, Some(&mut context)).unwrap();
+            let (device, context) = (device.unwrap(), context.unwrap());
+            let area = RECT { left: -4, top: -2, right: 4, bottom: 4 };
+            let left = DisplaySlice::new(area, RECT { left: -8, top: -4, right: 0, bottom: 4 }).unwrap();
+            let right = DisplaySlice::new(area, RECT { left: 0, top: 0, right: 8, bottom: 8 }).unwrap();
+            assert!(!left.fills(8, 6) && !right.fills(8, 6));
+
+            let source = |tag| {
+                let pixels: Vec<[u8; 4]> = (0..8).flat_map(|y| (0..8).map(move |x| [x, y, tag, 255])).collect();
+                let surface = texture(&device, 8, 8, false).unwrap();
+                context.UpdateSubresource(&surface, 0, None, pixels.as_ptr().cast(), 32, 0);
+                surface
+            };
+            let combined = texture(&device, 8, 6, false).unwrap();
+            let staging = texture(&device, 8, 6, true).unwrap();
+            let target = Surface::new(null_mut(), 8, 6).unwrap();
+            clear_composition(&device, &context, &combined).unwrap();
+            right.copy(&context, &source(80), &combined);
+            for tag in [20, 40] {
+                left.copy(&context, &source(tag), &combined);
+                context.CopyResource(&staging, &combined);
+                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).unwrap();
+                target.write_rows(mapped.pData.cast(), mapped.RowPitch as usize, 8, 6);
+                context.Unmap(&staging, 0);
+                for (index, pixel) in target.bytes(8, 6).chunks_exact(4).enumerate() {
+                    let (x, y) = ((index % 8) as u8, (index / 8) as u8);
+                    let expected = match (x, y) {
+                        (0..=3, _) => [x + 4, y + 2, tag, 255],
+                        (_, 0..=1) => [0, 0, 0, 255],
+                        _ => [x - 4, y - 2, 80, 255],
+                    };
+                    assert_eq!(pixel, expected, "pixel ({x}, {y}) after updating the left display");
+                }
+            }
+        }
+    }
+
+    /// Opens the real DXGI outputs together without acquiring any desktop pixels.
+    #[test]
+    #[ignore = "requires two unrotated displays on the default adapter in the desktop session"]
+    fn dxgi_initializes_a_cross_display_area() {
+        use windows_sys::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
+        unsafe {
+            SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let monitors = crate::targets::monitors();
+            let [first, second] = &monitors[..] else { panic!("expected two displays") };
+            let center = |rect: &RECT| ((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2);
+            let (ax, ay) = center(first);
+            let (bx, by) = center(second);
+            let area = RECT { left: ax.min(bx) - 8, top: ay.min(by) - 8, right: ax.max(bx) + 8, bottom: ay.max(by) + 8 };
+            let (width, height) = video_size(area.right - area.left, area.bottom - area.top, Quality::Original);
+            let duplicator = Duplicator::new(area, width, height).expect("cross-display DXGI setup");
+            assert_eq!(duplicator.displays.len(), 2);
+            assert!(duplicator.composition.is_some());
+            println!("Opened both displays for a {width} × {height} DXGI recording area.");
+        }
     }
 
     /// Three seconds of a full-HD area at the default 60 fps; prints dropped

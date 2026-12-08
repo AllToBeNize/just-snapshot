@@ -39,6 +39,7 @@ pub(super) unsafe fn session(instance: HINSTANCE) -> HWND {
     );
     assert!(!window.is_null());
     SESSION.replace(Some(Selection {
+        window,
         desktop,
         dimmed: surface(),
         back_buffer: surface(),
