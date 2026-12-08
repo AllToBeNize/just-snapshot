@@ -19,7 +19,7 @@ fn the_recording_picker_shows_the_live_screen_through_a_dim_mask() {
     unsafe {
         let instance = GetModuleHandleW(null());
         let _ = register(instance);
-        open_record(instance).unwrap();
+        pick_or_start_record(instance).unwrap();
         let window = FindWindowW(CLASS, null());
         assert!(!window.is_null());
         let rect = RECT { left: 100, top: 100, right: 300, bottom: 300 };
@@ -64,6 +64,31 @@ fn the_recording_picker_shows_the_live_screen_through_a_dim_mask() {
         assert_eq!(outside, [0, 0, 0, 102], "outside: the dim mask over the live screen");
         DestroyWindow(window);
         pump(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn the_record_shortcut_confirms_only_a_locked_area() {
+    unsafe {
+        let instance = GetModuleHandleW(null());
+        let _ = register(instance);
+        let _ = crate::recording_ui::register(instance);
+        let window = session(instance);
+        SESSION.with_borrow_mut(|session| {
+            let selection = session.as_mut().unwrap();
+            selection.automatic = true;
+            selection.record = Some(crate::recorder::Options { countdown: true, ..Default::default() });
+        });
+        pick_or_start_record(instance).unwrap();
+        assert_ne!(IsWindow(window), 0, "the shortcut waits for the user to lock an area");
+        assert!(!crate::recording_ui::is_recording());
+        SESSION.with_borrow_mut(|session| session.as_mut().unwrap().automatic = false);
+        pick_or_start_record(instance).unwrap();
+        let started = crate::recording_ui::is_recording();
+        crate::recording_ui::stop(false);
+        assert!(started, "the shortcut starts the countdown for the locked area");
+        assert_eq!(IsWindow(window), 0);
+        assert!(!crate::recording_ui::is_recording());
     }
 }
 

@@ -176,7 +176,7 @@ impl HintMode {
                     (Mouse(Icon::Resize), w!("拖动边线缩放")),
                     (Key("方向键"), w!("微调位置")),
                     (Mouse(Icon::MouseLeft), w!("单击尺寸输入宽高")),
-                    (Key("Enter"), w!("开始录制")),
+                    (HintInput::Bound(Binding::Record), w!("开始录制")),
                     (Mouse(Icon::MouseRight), w!("返回自动框选")),
                     (Key("Esc"), w!("退出")),
                 ],

@@ -149,14 +149,20 @@ pub enum Badge {
     Arrow,
 }
 
-/// A filled circle with a white check, exclamation mark or download arrow.
+/// A filled badge with a check, exclamation mark or download arrow.
 pub unsafe fn badge(dc: HDC, rect: RECT, color: u32, kind: Badge, on: u32) {
     let Some(graphics) = Graphics::new(dc) else {
         return;
     };
     let bounds = to_f(rect);
-    graphics.fill_ellipse(bounds, argb(color, 255));
     let size = bounds[2] - bounds[0];
+    if kind == Badge::Exclamation {
+        let radius = size * 0.23;
+        graphics.fill_round(bounds, radius, argb(color, 255));
+        graphics.stroke_round(inset(bounds, 0.5), radius, argb(on, 255), 1.0);
+    } else {
+        graphics.fill_ellipse(bounds, argb(color, 255));
+    }
     let (cx, cy) = ((bounds[0] + bounds[2]) / 2.0, (bounds[1] + bounds[3]) / 2.0);
     let width = (size * 0.13).max(1.4);
     match kind {

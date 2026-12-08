@@ -10,7 +10,8 @@ pub(super) unsafe fn update_drag(window: HWND, point: POINT, end: bool) -> bool 
         drag.started |=
             (drag.anchor.x - point.x).abs() >= 2 || (drag.anchor.y - point.y).abs() >= 2;
         let inside = contains(selection.rect, point);
-        let copy = end && drag.copy_on_click && !drag.started && inside;
+        let confirm = end && drag.confirm_on_click && !drag.started && inside;
+        let confirm_action = confirm.then_some(if selection.record.is_some() { Action::Record } else { Action::Copy });
         if drag.started {
             selection.rect = drag_rect(
                 drag.kind,
@@ -29,9 +30,9 @@ pub(super) unsafe fn update_drag(window: HWND, point: POINT, end: bool) -> bool 
                 selection.annotations.record_region(drag.previous);
             }
         }
-        Some((previous, selection.rect, selection.canvas, copy))
+        Some((previous, selection.rect, selection.canvas, confirm_action))
     });
-    if let Some((old, new, canvas, copy)) = dirty {
+    if let Some((old, new, canvas, confirm_action)) = dirty {
         invalidate_change(window, old, new, canvas);
         refresh_toolbar(window);
         refresh_hint(window);
@@ -39,8 +40,8 @@ pub(super) unsafe fn update_drag(window: HWND, point: POINT, end: bool) -> bool 
         if end {
             ReleaseCapture();
         }
-        if copy {
-            command(window, Action::Copy);
+        if let Some(action) = confirm_action {
+            command(window, action);
         }
     }
     dirty.is_some()

@@ -124,7 +124,7 @@ impl Action {
     pub fn tip(self) -> String {
         let name = self.label();
         let key = match self {
-            Self::Record => "Enter".into(),
+            Self::Record => crate::hotkey::current().get(Binding::Record).label(),
             Self::SystemAudio | Self::Microphone | Self::KeysPanel | Self::PadPanel => "单击开 / 关".into(),
             _ => match self.binding() {
                 Some(binding) => crate::hotkey::current().get(binding).label(),

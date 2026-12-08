@@ -137,12 +137,18 @@ enum Target {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum CaptureStatus {
-    Unset,
+enum ShortcutStatus {
+    Unchecked,
     Active,
     Available,
     Occupied,
     Duplicate(usize),
+}
+
+impl ShortcutStatus {
+    fn is_conflict(self) -> bool {
+        matches!(self, Self::Occupied | Self::Duplicate(_))
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -209,6 +215,18 @@ impl Draft {
         })
     }
 
+    fn shortcut_statuses(&self, mut probe: impl FnMut(Shortcut) -> ShortcutStatus) -> [ShortcutStatus; FIELDS] {
+        std::array::from_fn(|index| {
+            if let Some(other) = self.duplicate_of(index) {
+                return ShortcutStatus::Duplicate(other);
+            }
+            match self.slot(index) {
+                Some(shortcut) if index == SECONDARY || BINDINGS[index].global().is_some() => probe(shortcut),
+                _ => ShortcutStatus::Unchecked,
+            }
+        })
+    }
+
     fn step_opacity(&mut self, delta: i32) {
         self.opacity_step = (i32::from(self.opacity_step) + delta).clamp(1, 100) as u8;
     }
@@ -231,8 +249,7 @@ impl Draft {
 struct State {
     owner: HWND,
     draft: Draft,
-    /// Status of the main and the second capture shortcut.
-    capture_status: [CaptureStatus; 2],
+    shortcut_status: [ShortcutStatus; FIELDS],
     recording: Option<usize>,
     held: u32,
     hovered: Option<Target>,
@@ -606,6 +623,20 @@ impl Layout {
         (value as f32 * self.scale).round() as i32
     }
 
+    fn key_warning(&self, index: usize, label: RECT, text_width: i32) -> RECT {
+        let label_right = label.left + text_width;
+        let gear = match BINDINGS.get(index) {
+            Some(Binding::Translate) => self.service.right,
+            Some(Binding::SearchImage) => self.search_service.right,
+            Some(Binding::ExtractText) => self.ocr_service.right,
+            _ => label_right,
+        };
+        let size = self.s(15);
+        let left = label_right.max(gear) + self.s(6);
+        let top = (label.top + label.bottom - size) / 2;
+        RECT { left, top, right: left + size, bottom: top + size }
+    }
+
     fn targets(&self) -> Box<dyn Iterator<Item = (Target, RECT)> + '_> {
         let common = (0..TABS.len())
             .map(|index| (Target::Tab(index), self.tabs[index]))
@@ -712,13 +743,15 @@ pub fn is_recording() -> bool {
 }
 
 pub unsafe fn open(owner: HWND, instance: HINSTANCE) -> io::Result<()> {
+    // The other program may have released the shortcut since startup.
+    retry_hotkey(owner);
     let existing = WINDOW.get();
     if !existing.is_null() {
+        refresh_shortcut_status(existing);
+        redraw(existing);
         SetForegroundWindow(existing);
         return Ok(());
     }
-    // The other program may have released the shortcut since startup.
-    retry_hotkey(owner);
     let start_at_login = startup::is_enabled().map_err(io::Error::other)?;
     // A frameless window: the header doubles as the title bar.
     let window = CreateWindowExW(
@@ -766,7 +799,7 @@ unsafe fn install(window: HWND, owner: HWND, draft: Draft) {
     STATE.set(Some(State {
         owner,
         draft,
-        capture_status: [CaptureStatus::Active, CaptureStatus::Unset],
+        shortcut_status: [ShortcutStatus::Unchecked; FIELDS],
         recording: None,
         held: 0,
         hovered: None,
@@ -791,7 +824,7 @@ unsafe fn install(window: HWND, owner: HWND, draft: Draft) {
     if ocr_pack::is_downloading() {
         ocr_pack::retarget(window);
     }
-    refresh_capture_status(window);
+    refresh_shortcut_status(window);
 }
 
 /// Sizes the window to the layout; centers it unless a DPI change suggested a spot.
@@ -818,19 +851,13 @@ unsafe fn place(window: HWND, suggested: Option<RECT>) {
     SetWindowPos(window, null_mut(), x, y, width, height, SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
-/// Whether each edited capture shortcut works: Snapshot already holds it as
-/// a capture key, or it is free to register right now.
-unsafe fn refresh_capture_status(window: HWND) {
+/// Checks the edited globals against Windows when the draft or focus changes.
+unsafe fn refresh_shortcut_status(window: HWND) {
     let draft = STATE.with_borrow(|state| state.as_ref().map(|state| state.draft));
     let Some(draft) = draft else { return };
-    let status = [0, SECONDARY].map(|index| {
-        let Some(shortcut) = draft.slot(index) else {
-            return CaptureStatus::Unset;
-        };
-        if let Some(other) = draft.duplicate_of(index) {
-            CaptureStatus::Duplicate(other)
-        } else if global_hotkey::holds(shortcut) {
-            CaptureStatus::Active
+    let status = draft.shortcut_statuses(|shortcut| {
+        if global_hotkey::holds(shortcut) {
+            ShortcutStatus::Active
         } else if RegisterHotKey(
             window,
             PROBE_HOTKEY,
@@ -839,12 +866,12 @@ unsafe fn refresh_capture_status(window: HWND) {
         ) != 0
         {
             UnregisterHotKey(window, PROBE_HOTKEY);
-            CaptureStatus::Available
+            ShortcutStatus::Available
         } else {
-            CaptureStatus::Occupied
+            ShortcutStatus::Occupied
         }
     });
-    with_state(|state| state.capture_status = status);
+    with_state(|state| state.shortcut_status = status);
 }
 
 fn with_state<R>(action: impl FnOnce(&mut State) -> R) -> Option<R> {
@@ -947,7 +974,7 @@ unsafe fn activate(window: HWND, target: Target) {
                     state.recording = None;
                 }
             });
-            refresh_capture_status(window);
+            refresh_shortcut_status(window);
             redraw(window);
         }
         Target::Theme(index) => {
@@ -961,7 +988,7 @@ unsafe fn activate(window: HWND, target: Target) {
                 state.recording = None;
                 state.notice = Notice::Hint("已恢复默认，保存后生效".into());
             });
-            refresh_capture_status(window);
+            refresh_shortcut_status(window);
             animate(window);
         }
         Target::Service => {
@@ -1169,7 +1196,7 @@ unsafe fn record_key(window: HWND, key: u32) -> bool {
             state.recording = None;
             state.notice = Notice::None;
         });
-        refresh_capture_status(window);
+        refresh_shortcut_status(window);
     } else {
         with_state(|state| {
             state.notice = Notice::Hint(
@@ -1337,6 +1364,7 @@ unsafe extern "system" fn window_proc(
             redraw(window);
         }
         WM_ACTIVATE if (wparam & 0xffff) as u32 != WA_INACTIVE => {
+            refresh_shortcut_status(window);
             // The translation or image search window may have changed them.
             with_state(|state| {
                 state.translate_summary = translate_summary();
@@ -1534,8 +1562,18 @@ impl<'a> Painter<'a> {
         };
         icons::paint(self.dc, icon, binding_icon(BINDINGS[index]), palette.icon);
         let label = RECT { left: icon.right + self.s(10), right: self.layout.keys[index].left, ..row };
-        self.text(label, BINDINGS[index].label(), self.state.fonts.body, palette.text, DT_LEFT | DT_VCENTER);
+        self.key_label(index, label, BINDINGS[index].label(), self.state.fonts.body, DT_VCENTER);
         self.key_field(index, self.s(24));
+    }
+
+    unsafe fn key_label(&self, index: usize, bounds: RECT, label: &str, font: HFONT, valign: u32) {
+        let palette = self.palette;
+        self.text(bounds, label, font, palette.text, DT_LEFT | valign);
+        if self.state.recording != Some(index) && self.state.shortcut_status[index].is_conflict() {
+            let width = ui::measure(self.dc, label, font);
+            let badge = self.layout.key_warning(index, bounds, width);
+            ui::badge(self.dc, badge, palette.warning_soft, Badge::Exclamation, palette.warning);
+        }
     }
 
     /// A settings row's title and description, between `left` and `right`.
@@ -1929,7 +1967,7 @@ impl<'a> Painter<'a> {
             right: main.left,
             bottom: row_middle,
         };
-        self.text(title, "开始截图", fonts.heading, palette.text, DT_LEFT | DT_BOTTOM);
+        self.key_label(0, title, "开始截图", fonts.heading, DT_BOTTOM);
         self.text(
             RECT {
                 top: row_middle + self.s(3),
@@ -1969,7 +2007,7 @@ impl<'a> Painter<'a> {
             right: self.layout.clear.left - self.s(8),
             bottom: middle,
         };
-        self.text(label, "副键位", fonts.body, palette.text, DT_LEFT | DT_BOTTOM);
+        self.key_label(SECONDARY, label, "副键位", fonts.body, DT_BOTTOM);
         let status = RECT {
             top: middle + self.s(2),
             bottom: middle + self.s(21),
@@ -1987,29 +2025,28 @@ impl<'a> Painter<'a> {
     unsafe fn status_line(&self, rect: RECT, index: usize, align: u32) {
         let palette = self.palette;
         let fonts = &self.state.fonts;
-        let which = usize::from(index == SECONDARY);
         let (color, label, badge) = if self.state.recording == Some(index) {
             (palette.tertiary, "按下新的组合键，Esc 取消".to_string(), None)
         } else {
-            match self.state.capture_status[which] {
-                CaptureStatus::Unset => (
+            match self.state.shortcut_status[index] {
+                ShortcutStatus::Unchecked => (
                     palette.secondary,
                     "可选，和主键位同时生效".to_string(),
                     None,
                 ),
-                CaptureStatus::Active => (palette.success, "已生效".into(), Some(Badge::Check)),
-                CaptureStatus::Available => {
+                ShortcutStatus::Active => (palette.success, "已生效".into(), Some(Badge::Check)),
+                ShortcutStatus::Available => {
                     (palette.success, "可以使用，保存后生效".into(), Some(Badge::Check))
                 }
-                CaptureStatus::Occupied => (
+                ShortcutStatus::Occupied => (
                     palette.warning,
                     "已被其他程序占用，换一个组合键试试".into(),
-                    Some(Badge::Exclamation),
+                    None,
                 ),
-                CaptureStatus::Duplicate(other) => (
+                ShortcutStatus::Duplicate(other) => (
                     palette.warning,
                     format!("和「{}」重复", field_label(other)),
-                    Some(Badge::Exclamation),
+                    None,
                 ),
             }
         };
@@ -2072,40 +2109,7 @@ impl<'a> Painter<'a> {
             );
         }
         for index in 1..RECORD_START {
-            let row = layout.rows[index];
-            if (index - 1) as i32 % ROWS != 0 {
-                ui::fill(
-                    self.dc,
-                    RECT {
-                        left: row.left + self.s(12),
-                        top: row.top,
-                        right: row.right - self.s(12),
-                        bottom: row.top + 1,
-                    },
-                    palette.divider,
-                );
-            }
-            let size = self.s(20);
-            let icon = RECT {
-                left: row.left + self.s(12),
-                top: (row.top + row.bottom - size) / 2,
-                right: row.left + self.s(12) + size,
-                bottom: (row.top + row.bottom - size) / 2 + size,
-            };
-            icons::paint(self.dc, icon, binding_icon(BINDINGS[index]), palette.icon);
-            let label = RECT {
-                left: icon.right + self.s(10),
-                right: layout.keys[index].left,
-                ..row
-            };
-            self.text(
-                label,
-                BINDINGS[index].label(),
-                self.state.fonts.body,
-                palette.text,
-                DT_LEFT | DT_VCENTER,
-            );
-            self.key_field(index, self.s(24));
+            self.binding_row(index, (index - 1) as i32 % ROWS != 0);
         }
         self.service_link(Target::Service, self.layout.service);
         self.service_link(Target::SearchService, self.layout.search_service);
@@ -2118,7 +2122,6 @@ impl<'a> Painter<'a> {
         let field = self.layout.keys[index];
         let target = Target::Key(index);
         let recording = self.state.recording == Some(index);
-        let duplicate = self.state.draft.duplicate_of(index).is_some();
         let Some(graphics) = Graphics::new(self.dc) else {
             return;
         };
@@ -2131,13 +2134,9 @@ impl<'a> Painter<'a> {
             let alpha = (110.0 + 145.0 * wave) as u8;
             graphics.stroke_round(ui::inset(bounds, 0.75), radius, argb(palette.accent, alpha), 1.5);
         } else {
-            let base = if duplicate { palette.warning_soft } else { palette.card };
-            let face = self.face(target, base);
+            let face = self.face(target, palette.card);
             if face != palette.card {
                 graphics.fill_round(bounds, radius, argb(face, 255));
-            }
-            if duplicate {
-                graphics.stroke_round(ui::inset(bounds, 0.75), radius, argb(palette.warning, 200), 1.5);
             }
         }
         drop(graphics);
@@ -2213,9 +2212,8 @@ impl<'a> Painter<'a> {
             right -= width + gap;
         }
         drop(graphics);
-        let color = if duplicate && !recording { palette.warning } else { palette.text };
         for (cap, part) in caps.into_iter().rev().zip(&parts) {
-            self.text(cap, part, font, color, DT_CENTER | DT_VCENTER);
+            self.text(cap, part, font, palette.text, DT_CENTER | DT_VCENTER);
         }
     }
 
@@ -2597,7 +2595,7 @@ mod tests {
         duplicate
             .bindings
             .set(Binding::Copy, Shortcut::parse("Ctrl+S").unwrap());
-        let mut cases: Vec<(String, f32, Draft, CaptureStatus, Option<usize>, u32)> = THEMES
+        let mut cases: Vec<(String, f32, Draft, ShortcutStatus, Option<usize>, u32)> = THEMES
             .into_iter()
             .map(|theme| {
                 (
@@ -2607,25 +2605,25 @@ mod tests {
                         theme,
                         ..Draft::defaults()
                     },
-                    CaptureStatus::Active,
+                    ShortcutStatus::Active,
                     None,
                     0,
                 )
             })
             .collect();
         cases.extend([
-            ("occupied".into(), 1.0, Draft::defaults(), CaptureStatus::Occupied, None, 0),
-            ("record-tab".into(), 1.0, Draft::defaults(), CaptureStatus::Active, None, 0),
-            ("services-tab".into(), 1.0, Draft { ocr: ocr_pack::Engine::Accurate, ..Draft::defaults() }, CaptureStatus::Active, None, 0),
+            ("occupied".into(), 1.0, Draft::defaults(), ShortcutStatus::Occupied, None, 0),
+            ("record-tab".into(), 1.25, Draft { theme: Theme::Midnight, ..Draft::defaults() }, ShortcutStatus::Active, None, 0),
+            ("services-tab".into(), 1.0, Draft { ocr: ocr_pack::Engine::Accurate, ..Draft::defaults() }, ShortcutStatus::Active, None, 0),
             (
                 "recording".into(),
                 1.0,
                 Draft::defaults(),
-                CaptureStatus::Active,
+                ShortcutStatus::Active,
                 Some(0),
                 MOD_CONTROL | MOD_ALT,
             ),
-            ("duplicate".into(), 1.0, duplicate, CaptureStatus::Active, None, 0),
+            ("duplicate".into(), 1.0, duplicate, ShortcutStatus::Active, None, 0),
             (
                 "secondary".into(),
                 1.0,
@@ -2633,7 +2631,7 @@ mod tests {
                     secondary: Shortcut::parse("Ctrl+Shift+A"),
                     ..Draft::defaults()
                 },
-                CaptureStatus::Active,
+                ShortcutStatus::Active,
                 None,
                 0,
             ),
@@ -2644,7 +2642,7 @@ mod tests {
                     start_at_login: false,
                     ..Draft::defaults()
                 },
-                CaptureStatus::Available,
+                ShortcutStatus::Available,
                 None,
                 0,
             ),
@@ -2654,14 +2652,18 @@ mod tests {
                 let state = State {
                     owner: null_mut(),
                     draft,
-                    capture_status: [
-                        status,
-                        if draft.secondary.is_some() {
-                            CaptureStatus::Occupied
+                    shortcut_status: draft.shortcut_statuses(|shortcut| {
+                        if draft.slot(0) == Some(shortcut) {
+                            status
+                        } else if draft.secondary == Some(shortcut)
+                            || (name == "record-tab" && [Binding::RecordPause, Binding::ShowPad]
+                                .into_iter().any(|binding| shortcut == draft.bindings.get(binding)))
+                        {
+                            ShortcutStatus::Occupied
                         } else {
-                            CaptureStatus::Unset
-                        },
-                    ],
+                            ShortcutStatus::Available
+                        }
+                    }),
                     recording,
                     held,
                     hovered: None,
@@ -2761,6 +2763,29 @@ mod tests {
         assert!(draft.first_duplicate().is_none());
         let preferences = draft.preferences().unwrap();
         assert_eq!(preferences.globals(false).len(), 8, "main, second, window, last capture, record, full screen and the two panels");
+    }
+
+    #[test]
+    fn marks_every_duplicate_and_each_occupied_global_shortcut() {
+        let mut draft = Draft::defaults();
+        let copy = Binding::Copy as usize;
+        let save = Binding::Save as usize;
+        let record = Binding::Record as usize;
+        let pause = Binding::RecordPause as usize;
+        let local = Binding::Undo as usize;
+        draft.set_slot(copy, draft.slot(save).unwrap());
+        draft.set_slot(SECONDARY, Shortcut::parse("F1").unwrap());
+        let occupied = [draft.slot(record), draft.slot(pause), draft.slot(SECONDARY), draft.slot(local)];
+        let status = draft.shortcut_statuses(|shortcut| {
+            if occupied.contains(&Some(shortcut)) { ShortcutStatus::Occupied } else { ShortcutStatus::Available }
+        });
+        assert_eq!(status[copy], ShortcutStatus::Duplicate(save));
+        assert_eq!(status[save], ShortcutStatus::Duplicate(copy));
+        for index in [record, pause, SECONDARY] {
+            assert_eq!(status[index], ShortcutStatus::Occupied);
+        }
+        assert_eq!(status[local], ShortcutStatus::Unchecked);
+        assert_eq!(status[Binding::Capture as usize], ShortcutStatus::Available);
     }
 
     #[test]

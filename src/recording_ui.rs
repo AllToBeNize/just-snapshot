@@ -54,7 +54,6 @@ const GIF_PROGRESS: u32 = WM_APP + 2;
 const GIF_DONE: u32 = WM_APP + 3;
 /// The result card closes by itself after this long untouched.
 const CARD_MS: u32 = 15_000;
-const WDA_EXCLUDEFROMCAPTURE: u32 = 0x11;
 const RED: u32 = 0x0040_40e8;
 const AMBER: u32 = 0x0020_a0f0;
 
@@ -927,6 +926,8 @@ unsafe extern "system" fn bar_proc(window: HWND, message: u32, wparam: WPARAM, l
                 }
             });
             KillTimer(window, TICK_TIMER);
+            // The same window is now a result card, after the recorder has stopped.
+            SetWindowDisplayAffinity(window, WDA_NONE);
             draw_bar();
             SetTimer(window, CLOSE_TIMER, CARD_MS, None);
         }
@@ -961,6 +962,32 @@ unsafe extern "system" fn bar_proc(window: HWND, message: u32, wparam: WPARAM, l
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_saved_result_bar_can_be_captured() {
+        unsafe {
+            let instance = windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(null());
+            let _ = register(instance);
+            let bar = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW, BAR_CLASS, null(), WS_POPUP,
+                0, 0, 1, 1, null_mut(), null_mut(), instance, null());
+            assert!(!bar.is_null());
+            if SetWindowDisplayAffinity(bar, WDA_EXCLUDEFROMCAPTURE) == 0 {
+                DestroyWindow(bar);
+                println!("skipped: display affinity is unavailable on this desktop");
+                return;
+            }
+            let saved = Box::new(Ok::<_, String>(Summary {
+                path: PathBuf::from("recording.mp4"), seconds: 3.0, frames: 150,
+                dropped: 30, warnings: Vec::new(), cancelled: false,
+            }));
+            SendMessageW(bar, SAVED, 0, Box::into_raw(saved) as LPARAM);
+            let mut affinity = WDA_EXCLUDEFROMCAPTURE;
+            let got_affinity = GetWindowDisplayAffinity(bar, &mut affinity);
+            DestroyWindow(bar);
+            assert_ne!(got_affinity, 0);
+            assert_eq!(affinity, WDA_NONE, "a finished recording's result bar is visible to screen capture");
+        }
+    }
 
     #[test]
     fn options_parse_with_defaults() {

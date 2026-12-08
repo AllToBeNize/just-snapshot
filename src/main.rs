@@ -624,8 +624,8 @@ unsafe fn capture_window(window: HWND) {
     }
 }
 
-/// One shortcut for both: stops and saves a running recording, otherwise
-/// opens the area picker for a new one. While a file is still being saved, does nothing.
+/// One shortcut picks the area, starts recording it, then stops and saves.
+/// While a file is still being saved, it does nothing.
 unsafe fn toggle_record(window: HWND) {
     if recording_ui::is_recording() {
         recording_ui::stop(false);
@@ -634,7 +634,7 @@ unsafe fn toggle_record(window: HWND) {
     if settings::is_recording() || recording_ui::is_busy() {
         return;
     }
-    if let Err(error) = selection::open_record(GetModuleHandleW(null())) {
+    if let Err(error) = selection::pick_or_start_record(GetModuleHandleW(null())) {
         show_error(window, &format!("无法开始录像。\n{error}"));
     }
 }

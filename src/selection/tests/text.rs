@@ -36,6 +36,7 @@ fn new_text_can_be_resized_before_typing_and_reopened_after_moving() {
         let mut annotations = History::default();
         annotations.tool = Some(Tool::Text);
         SESSION.replace(Some(Selection {
+            window,
             desktop,
             dimmed: surface(),
             back_buffer: surface(),

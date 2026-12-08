@@ -441,14 +441,14 @@ pub(super) unsafe fn command(window: HWND, action: Action) {
     }
 }
 
-/// The recording area picker's toolbar and keys: start, the two sound
-/// switches, cancel. Enter and double-click start recording.
+/// The recording area picker's actions. The start button, its shortcut and
+/// double-click all dispatch `Record`.
 unsafe fn record_command(window: HWND, action: Action) {
     match action {
-        Action::Record | Action::Copy => {
+        Action::Record => {
             let picked = SESSION.with_borrow(|session| {
                 let selection = session.as_ref()?;
-                if selection.automatic || outline_empty(selection.rect) || selection.drag.is_some() {
+                if selection.automatic || outline_empty(selection.rect) || selection.drag.is_some() || selection.size_input.is_some() {
                     return None;
                 }
                 let desktop = selection.desktop.bounds;
