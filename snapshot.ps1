@@ -134,6 +134,33 @@ function Initialize-BuildTools {
     Invoke-Checked rustup @('target', 'add', $target)
 }
 
+function Set-SourcePathRemapping {
+    # Panic locations from Cargo dependencies can otherwise include the build
+    # account's profile directory in the distributed executable.
+    $separator = [char]0x1f
+    $flags = if ($env:CARGO_ENCODED_RUSTFLAGS) {
+        $env:CARGO_ENCODED_RUSTFLAGS -split $separator
+    } else {
+        $unencodedFlags = $env:RUSTFLAGS, $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS, $env:CARGO_BUILD_RUSTFLAGS |
+            Where-Object { $_ } | Select-Object -First 1
+        $unencodedFlags -split ' +'
+    }
+    $roots = [ordered]@{
+        '/build/user' = $env:USERPROFILE
+        '/build/cargo' = $env:CARGO_HOME
+        '/build/rustup' = $env:RUSTUP_HOME
+        '/build/just-snapshot' = $projectRoot
+    }
+    $remaps = foreach ($entry in $roots.GetEnumerator()) {
+        if (-not $entry.Value) { continue }
+        $prefix = [IO.Path]::GetFullPath($entry.Value).TrimEnd('\', '/')
+        foreach ($path in @($prefix, $prefix.Replace('\', '/')) | Select-Object -Unique) {
+            "--remap-path-prefix=$path=$($entry.Key)"
+        }
+    }
+    $env:CARGO_ENCODED_RUSTFLAGS = (@($flags | Where-Object { $_ }) + @($remaps)) -join $separator
+}
+
 if ($Command -eq 'help') {
     @'
 just-snapshot build CLI (Windows x64)
@@ -156,12 +183,14 @@ Windows Credential Manager, which remote sessions cannot reach.
     exit 0
 }
 
+$originalRustFlags = $env:CARGO_ENCODED_RUSTFLAGS
 Push-Location $projectRoot
 try {
     $manifest = Get-Content Cargo.toml -Raw
     $version = [regex]::Match($manifest, '(?m)^version\s*=\s*"([^"]+)"').Groups[1].Value
     if (-not $version) { throw 'Cannot read package version from Cargo.toml.' }
     if ($Tag -and $Command -ne 'release') { throw '-Tag is only supported by release.' }
+    Set-SourcePathRemapping
     if ($Command -eq 'release-key') {
         Initialize-BuildTools
         Invoke-Checked cargo @('build', '--release', '--locked', '--target', $target, '--target-dir', 'target')
@@ -256,4 +285,7 @@ try {
 } catch {
     Write-Error $_ -ErrorAction Continue
     exit 1
-} finally { Pop-Location }
+} finally {
+    $env:CARGO_ENCODED_RUSTFLAGS = $originalRustFlags
+    Pop-Location
+}
