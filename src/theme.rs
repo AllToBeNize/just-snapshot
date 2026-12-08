@@ -41,11 +41,14 @@ pub struct Palette {
     pub shadow: u32,
     pub tooltip: u32,
     pub tooltip_text: u32,
+    pub size_badge: (u32, u32),
 }
 
 pub const fn rgb(red: u32, green: u32, blue: u32) -> u32 {
     red | (green << 8) | (blue << 16)
 }
+
+const SIZE_BADGE: (u32, u32) = (rgb(0, 0, 0), rgb(255, 255, 255));
 
 const GRAPHITE: Palette = Palette {
     background: rgb(0x1c, 0x1d, 0x20),
@@ -75,6 +78,7 @@ const GRAPHITE: Palette = Palette {
     shadow: rgb(0x0e, 0x0f, 0x11),
     tooltip: rgb(0x0f, 0x10, 0x12),
     tooltip_text: rgb(0xf2, 0xf2, 0xf2),
+    size_badge: SIZE_BADGE,
 };
 
 const MIDNIGHT: Palette = Palette {
@@ -105,6 +109,7 @@ const MIDNIGHT: Palette = Palette {
     shadow: rgb(0x08, 0x0b, 0x12),
     tooltip: rgb(0x0a, 0x0e, 0x17),
     tooltip_text: rgb(0xee, 0xf1, 0xf7),
+    size_badge: SIZE_BADGE,
 };
 
 const FOREST: Palette = Palette {
@@ -135,6 +140,7 @@ const FOREST: Palette = Palette {
     shadow: rgb(0x09, 0x0c, 0x0b),
     tooltip: rgb(0x0c, 0x10, 0x0e),
     tooltip_text: rgb(0xee, 0xf3, 0xf0),
+    size_badge: SIZE_BADGE,
 };
 
 const LIGHT: Palette = Palette {
@@ -165,6 +171,7 @@ const LIGHT: Palette = Palette {
     shadow: rgb(0xb4, 0xb8, 0xbe),
     tooltip: rgb(0x2d, 0x30, 0x34),
     tooltip_text: rgb(0xff, 0xff, 0xff),
+    size_badge: SIZE_BADGE,
 };
 
 impl Theme {

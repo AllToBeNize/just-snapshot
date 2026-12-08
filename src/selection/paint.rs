@@ -290,16 +290,22 @@ unsafe fn compose(selection: &Selection, area: RECT, region: Option<HRGN>) {
     let under = (opacity < 1.0)
         .then(|| keep_under(dc, &chrome_bounds(selection), area))
         .flatten();
-    // The size it is gliding to, not the frames on the way, and while
-    // choosing automatically the layer it is on.
-    let target = selection.rect;
-    let note = selection.layer_note.as_ref().filter(|_| selection.automatic).map(|note| format!(" · {note}")).unwrap_or_default();
-    let label = crate::wide(&format!("{} × {} px{note}", target.right - target.left, target.bottom - target.top));
-    let width = if note.is_empty() { BADGE_WIDTH } else { (size_badge_width(&label) + 24).clamp(BADGE_WIDTH, BADGE_MAX) };
-    if let Some(badge) = badge_with(rect, width, selection.desktop.bounds, selection.canvas)
-        .filter(|badge| intersect(*badge, area).is_some())
-    {
-        paint_size_badge(dc, badge, label.as_ptr());
+    if let Some(input) = selection.size_input {
+        if intersect(input.bounds, area).is_some() {
+            input.paint(dc);
+        }
+    } else {
+        // The size it is gliding to, not the frames on the way, and while
+        // choosing automatically the layer it is on.
+        let target = selection.rect;
+        let note = selection.layer_note.as_ref().filter(|_| selection.automatic).map(|note| format!(" · {note}")).unwrap_or_default();
+        let label = crate::wide(&format!("{} × {} px{note}", target.right - target.left, target.bottom - target.top));
+        let width = if note.is_empty() { BADGE_WIDTH } else { (size_badge_width(&label) + 24).clamp(BADGE_WIDTH, BADGE_MAX) };
+        if let Some(badge) = badge_with(rect, width, selection.desktop.bounds, selection.canvas)
+            .filter(|badge| intersect(*badge, area).is_some())
+        {
+            paint_size_badge(dc, badge, label.as_ptr());
+        }
     }
     if let Some(toolbar) = selection.toolbar {
         if intersect(toolbar.bounds, area).is_some() {

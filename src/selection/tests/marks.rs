@@ -1,6 +1,7 @@
 use super::super::*;
 use super::clipboard::session;
 use crate::annotation_options::Flag;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_TAB;
 
 unsafe fn mouse(window: HWND, message: u32, x: i32, y: i32) {
     SendMessageW(window, message, 0, ((y << 16) | x) as LPARAM);
@@ -87,11 +88,16 @@ fn clicking_inside_an_old_box_draws_a_new_one() {
 
 #[test]
 fn sizes_parse_and_stay_on_the_canvas() {
-    assert_eq!(parse_size("800 × 600"), Some((800, 600)));
-    assert_eq!(parse_size("1280x720"), Some((1280, 720)));
-    assert_eq!(parse_size(" 64*48 "), Some((64, 48)));
-    assert_eq!(parse_size("800"), None);
-    assert_eq!(parse_size("0x5"), None);
+    assert_eq!(parse_dimension("800"), Some(800));
+    assert_eq!(parse_dimension("048"), Some(48));
+    for invalid in ["", "0", "+8", "-8", "8px", "8 0", "2.5", "2147483648"] {
+        assert_eq!(parse_dimension(invalid), None, "{invalid}");
+    }
+    assert!(valid_size_paste(&crate::wide("800")));
+    assert!(!valid_size_paste(&[b'8' as u16]));
+    for invalid in ["", "800 × 600", "800px", " 800", "８００", "00000000001"] {
+        assert!(!valid_size_paste(&crate::wide(invalid)), "{invalid}");
+    }
     let canvas = RECT { right: 640, bottom: 420, ..Default::default() };
     let rect = RECT { left: 500, top: 300, right: 560, bottom: 360 };
     let moved = sized(rect, 300, 200, canvas);
@@ -110,12 +116,42 @@ fn typing_in_the_size_badge_resizes_the_selection() {
             let selection = s.as_ref().unwrap();
             size_badge(selection.rect, selection.desktop.bounds, selection.canvas).unwrap()
         });
-        mouse(window, WM_LBUTTONDOWN, (badge.left + badge.right) / 2, (badge.top + badge.bottom) / 2);
+        let point = POINT { x: (badge.left + badge.right) / 2 - 27, y: (badge.top + badge.bottom) / 2 };
+        update_cursor(point);
+        assert_eq!(GetCursor(), LoadCursorW(null_mut(), IDC_IBEAM));
+        mouse(window, WM_LBUTTONDOWN, point.x, point.y);
         let input = SESSION.with_borrow(|s| s.as_ref().unwrap().size_input).expect("a size box");
-        assert_eq!(String::from_utf16_lossy(&read_editor_text(input)), "500 × 220");
-        SetWindowTextW(input, crate::wide("320x180").as_ptr());
-        SendMessageW(window, SIZE_DONE, 1, input as LPARAM);
-        assert_eq!(SESSION.with_borrow(|s| s.as_ref().unwrap().selection_rect()), (60, 40, 380, 220));
+        let [width, height] = input.fields;
+        let read = |field| String::from_utf16_lossy(&read_editor_text(field));
+        assert_eq!(read(width), "500");
+        assert_eq!(read(height), "220");
+        SetCursor(LoadCursorW(null_mut(), IDC_ARROW));
+        SendMessageW(width, WM_SETCURSOR, width as WPARAM, HTCLIENT as LPARAM);
+        assert_eq!(GetCursor(), LoadCursorW(null_mut(), IDC_IBEAM));
+        for (field, text) in [(width, "3x2.0"), (height, "1x8.0")] {
+            SendMessageW(field, EM_SETSEL, 0, -1);
+            for unit in text.encode_utf16() {
+                SendMessageW(field, WM_CHAR, unit as WPARAM, 0);
+            }
+        }
+        assert_eq!(read(width), "320");
+        assert_eq!(read(height), "180");
+        SendMessageW(width, WM_KEYDOWN, VK_TAB as WPARAM, 0);
+        assert_eq!(GetFocus(), height);
+        let mut message = MSG::default();
+        assert_eq!(PeekMessageW(&mut message, window, SIZE_DONE, SIZE_DONE, PM_REMOVE), 0);
+        let divider = (input.field_bounds[0].right + input.field_bounds[1].left) / 2;
+        update_cursor(POINT { x: divider, y: point.y });
+        assert_eq!(GetCursor(), LoadCursorW(null_mut(), IDC_ARROW));
+        mouse(window, WM_LBUTTONDOWN, divider, point.y);
+        assert!(SESSION.with_borrow(|s| s.as_ref().unwrap().size_input.is_some()));
+        mouse(window, WM_LBUTTONDOWN, 140, 120);
+        SESSION.with_borrow(|s| {
+            let selection = s.as_ref().unwrap();
+            assert!(selection.size_input.is_none());
+            assert!(selection.drag.is_none());
+            assert_eq!(selection.selection_rect(), (60, 40, 380, 220));
+        });
         command(window, Action::Undo);
         assert_eq!(SESSION.with_borrow(|s| s.as_ref().unwrap().selection_rect()), (60, 40, 560, 260));
         // Arrow keys move by a pixel; Ctrl grows from the bottom-right corner.

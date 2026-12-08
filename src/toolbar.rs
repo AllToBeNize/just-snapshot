@@ -481,7 +481,8 @@ pub unsafe fn size_badge_width(label: &[u16]) -> i32 {
 }
 
 pub unsafe fn paint_size_badge(dc: HDC, bounds: RECT, label: *const u16) {
-    paint_label(dc, bounds, label, 0, 0x00ff_ffff, false);
+    let (background, text) = theme::palette().size_badge;
+    paint_label(dc, bounds, label, background, text, false);
 }
 
 unsafe fn paint_label(

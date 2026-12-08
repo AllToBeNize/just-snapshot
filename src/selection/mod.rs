@@ -20,11 +20,11 @@ use windows_sys::{
                 IMN_OPENCANDIDATE,
             },
             Input::KeyboardAndMouse::{
-                GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, MOD_ALT, MOD_CONTROL, MOD_SHIFT,
+                GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, MOD_ALT, MOD_CONTROL, MOD_SHIFT,
                 TME_LEAVE, TRACKMOUSEEVENT, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_LEFT,
                 VK_RETURN, VK_RIGHT, VK_SPACE, VK_UP,
             },
-            Shell::{DefSubclassProc, SetWindowSubclass},
+            Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
             WindowsAndMessaging::*,
         },
     },
@@ -193,7 +193,7 @@ struct Selection {
     selected_mark: Option<usize>,
     mark_drag: Option<MarkDrag>,
     /// The box for typing an exact size, over the size badge.
-    size_input: Option<HWND>,
+    size_input: Option<SizeInput>,
     /// Elements under the pointer from the last probe, in screen coordinates.
     element_layers: Vec<Layer>,
     /// A layer chosen with the side buttons, kept until the pointer moves.
@@ -702,6 +702,9 @@ unsafe fn handle_message(window: HWND, message: u32, wparam: WPARAM, lparam: LPA
         WM_ERASEBKGND => return 1,
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
             let point = mouse_point(lparam);
+            if size_input_click(window, point) {
+                return 0;
+            }
             let bars_shown = SESSION.with_borrow(|session| session.as_ref().is_some_and(|s| !s.chrome.hidden));
             if let Some(bar) = SESSION
                 .with_borrow(|session| session.as_ref()?.panel_bar)
@@ -823,6 +826,9 @@ unsafe fn handle_message(window: HWND, message: u32, wparam: WPARAM, lparam: LPA
             update_loupe(window, point);
         }
         WM_RBUTTONUP => {
+            if size_input_click(window, mouse_point(lparam)) {
+                return 0;
+            }
             let editing =
                 SESSION.with_borrow(|session| session.as_ref().is_some_and(|s| s.editor.is_some()));
             finish_text(window, false);
@@ -866,6 +872,14 @@ unsafe fn handle_message(window: HWND, message: u32, wparam: WPARAM, lparam: LPA
             }
         }
         WM_CTLCOLOREDIT => {
+            if is_size_field(lparam as HWND) {
+                let dc = wparam as HDC;
+                let (background, text) = crate::theme::palette().size_badge;
+                SetTextColor(dc, text);
+                SetBkColor(dc, background);
+                SetDCBrushColor(dc, background);
+                return GetStockObject(DC_BRUSH) as LRESULT;
+            }
             if let Some(color) = SESSION.with_borrow(|session| {
                 let editor = session.as_ref()?.editor.as_ref()?;
                 (editor.window == lparam as HWND).then_some(editor.text.ink())

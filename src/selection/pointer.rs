@@ -250,9 +250,11 @@ pub(super) unsafe fn update_loupe(window: HWND, point: POINT) {
             .is_some_and(|drag| drag.started || !selection.automatic);
         // The recording picker shows the live screen; there is no frozen picture to magnify.
         let visible = selection.record.is_none()
+            && selection.size_input.is_none()
             && selection.annotations.tool.is_none()
             && contains(selection.canvas, point)
-            && (dragging || !selection.automatic && contains(selection.rect, point));
+            && (dragging || !selection.automatic && contains(selection.rect, point))
+            && !editable_size_badge(selection).is_some_and(|badge| contains(badge, point));
         if visible
             && previous.is_some_and(|loupe| loupe.point.x == point.x && loupe.point.y == point.y)
         {
@@ -328,6 +330,13 @@ pub(super) unsafe fn update_cursor(point: POINT) {
             return LoadCursorW(null_mut(), IDC_CROSS);
         };
         let system = |cursor| LoadCursorW(null_mut(), cursor);
+        if let Some(input) = selection.size_input.filter(|input| contains(input.bounds, point)) {
+            return system(if input.field_bounds.iter().any(|&bounds| contains(bounds, point)) {
+                IDC_IBEAM
+            } else {
+                IDC_ARROW
+            });
+        }
         if let Some(bar) = selection
             .panel_bar
             .filter(|bar| contains(bar.bounds, point))
@@ -362,6 +371,9 @@ pub(super) unsafe fn update_cursor(point: POINT) {
                     IDC_ARROW
                 },
             );
+        }
+        if editable_size_badge(selection).is_some_and(|badge| contains(badge, point)) {
+            return system(IDC_IBEAM);
         }
         let text_handle = selection
             .text_drag
