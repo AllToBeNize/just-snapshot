@@ -37,6 +37,14 @@ pub struct Word {
     pub carets: Vec<f32>,
 }
 
+impl Word {
+    /// The blank space between separate columns, larger than a word space.
+    pub fn column_gap(&self, next: &Word) -> bool {
+        let height = (self.rect[3] - self.rect[1]).max(next.rect[3] - next.rect[1]);
+        next.rect[0] - self.rect[2] > height * 1.5
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Line {
     pub words: Vec<Word>,
@@ -44,7 +52,11 @@ pub struct Line {
 
 impl Line {
     pub fn bounds(&self) -> [f32; 4] {
-        self.words.iter().fold(
+        Self::bounds_of(&self.words)
+    }
+
+    pub fn bounds_of(words: &[Word]) -> [f32; 4] {
+        words.iter().fold(
             [f32::MAX, f32::MAX, f32::MIN, f32::MIN],
             |[left, top, right, bottom], word| {
                 [

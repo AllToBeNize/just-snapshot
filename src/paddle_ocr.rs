@@ -16,6 +16,8 @@ use crate::{
     ocr::{self, Line, Word},
 };
 
+mod alignment;
+
 /// The detector input's short side is enlarged to at least this.
 const DET_SHORT_SIDE: f32 = 736.0;
 /// ... and its long side kept within this.
@@ -118,7 +120,11 @@ pub fn recognize(image: &Image, folder: &Path) -> Result<Vec<Line>, String> {
         .filter_map(|(region, decoded)| decoded.filter(|decoded| decoded.score >= TEXT_SCORE).map(|decoded| (*region, line(*region, &decoded))))
         .filter(|(_, line)| !line.words.is_empty())
         .collect();
-    Ok(merge_rows(pieces))
+    let mut lines = merge_rows(pieces);
+    for line in &mut lines {
+        alignment::refine(image, &mut line.words);
+    }
+    Ok(lines)
 }
 
 /// Small text gets cut inside identifiers, mostly at underscores; read

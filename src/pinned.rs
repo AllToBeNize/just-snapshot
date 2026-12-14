@@ -32,7 +32,7 @@ use windows_sys::{
             Shell::ShellExecuteW,
             Input::KeyboardAndMouse::{
                 GetDoubleClickTime, GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE,
-                TME_NONCLIENT, TRACKMOUSEEVENT, VK_CONTROL, VK_ESCAPE,
+                TME_NONCLIENT, TRACKMOUSEEVENT, VK_CONTROL, VK_ESCAPE, VK_SHIFT,
             },
             WindowsAndMessaging::*,
         },
@@ -68,9 +68,6 @@ const TRANSLATE_DONE: u32 = WM_APP + 2;
 const RETRANSLATE: u32 = WM_APP + 3;
 /// Posted by the image search thread; `lparam` owns a `Box<image_search::Outcome>`.
 const SEARCH_DONE: u32 = WM_APP + 4;
-/// A plain pin's text read from the program it came from; `lparam` owns a
-/// `Box<Option<Vec<ocr::Line>>>`.
-const ELEMENT_DONE: u32 = WM_APP + 5;
 const SHIMMER_TIMER: usize = 3;
 const SHIMMER_FRAME_MS: u32 = 33;
 const WHEEL_SCROLL: i32 = 48;
@@ -177,8 +174,6 @@ struct Pin {
     popup: HWND,
     /// Kept for recognizing again after a failure.
     source: Option<Image>,
-    /// The program the picture came from, asked for its text before recognizing.
-    element: Option<element_text::Source>,
     /// The text came from that program, not from recognition.
     read_from_element: bool,
     /// Whether the current text drag has moved past its first word.
@@ -400,7 +395,6 @@ pub unsafe fn open(image: Image, bounds: RECT, mode: Mode, element: Option<eleme
         translate: (mode == Mode::Translate).then(TranslatePane::new),
         popup: null_mut(),
         source,
-        element,
         read_from_element: false,
         dragged: false,
         scale,
@@ -438,9 +432,7 @@ pub unsafe fn open(image: Image, bounds: RECT, mode: Mode, element: Option<eleme
         open_popup(window, &mut *pin);
     }
     if recognize {
-        start_recognition(window, &mut *pin);
-    } else if let Some(element) = element {
-        read_element_text(window, element);
+        start_recognition(window, &mut *pin, element);
     }
     // A new pin starts on top and selected; pins kept above the others go back over it.
     select_only(window);
@@ -817,9 +809,8 @@ unsafe fn context_menu(window: HWND, pin: &mut Pin) {
         MENU_EXTRACT => extract_text(window, pin),
         MENU_TRANSLATE => translate_pin(window, pin),
         MENU_RECOGNIZE => {
-            pin.element = None;
             pin.read_from_element = false;
-            start_recognition(window, pin);
+            start_recognition(window, pin, None);
         }
         MENU_ABOVE => {
             let above = !pin.above;
@@ -971,7 +962,7 @@ unsafe fn extract_text(window: HWND, pin: &mut Pin) {
         Ok(image) => {
             pin.source = Some(image);
             pin.text = Some(TextLayer::new());
-            start_recognition(window, pin);
+            start_recognition(window, pin, None);
         }
         Err(error) => show_error(window, &format!("无法识别文字。\n{error}")),
     }
@@ -988,26 +979,15 @@ unsafe fn translate_pin(window: HWND, pin: &mut Pin) {
     match pin.text.as_ref().map(|text| &text.status) {
         None => extract_text(window, pin),
         Some(Status::Ready(_)) => start_translation(window, pin),
-        Some(Status::Failed) => start_recognition(window, pin),
+        Some(Status::Failed) => start_recognition(window, pin, None),
         // Still recognizing: OCR_DONE starts the translation.
         Some(Status::Recognizing) => {}
     }
 }
 
-/// A plain pin takes its text from the program when the program offers it,
-/// so it selects like a text pin; with none it stays a picture (no
-/// recognition runs behind it).
-unsafe fn read_element_text(window: HWND, element: element_text::Source) {
-    let target = window as isize;
-    std::thread::spawn(move || {
-        let result = Box::into_raw(Box::new(element_text::read(element)));
-        if PostMessageW(target as HWND, ELEMENT_DONE, 0, result as LPARAM) == 0 {
-            drop(Box::from_raw(result));
-        }
-    });
-}
-
-unsafe fn start_recognition(window: HWND, pin: &mut Pin) {
+/// Only ask the original program at capture time. A later menu command
+/// must read the frozen picture even if the program has moved or changed.
+unsafe fn start_recognition(window: HWND, pin: &mut Pin, element: Option<element_text::Source>) {
     let Some(source) = pin.source.clone() else { return };
     if let Some(text) = &mut pin.text {
         text.status = Status::Recognizing;
@@ -1019,10 +999,9 @@ unsafe fn start_recognition(window: HWND, pin: &mut Pin) {
     invalidate(window);
     refresh_popup(window, pin);
     let target = window as isize;
-    let element = pin.element;
     std::thread::spawn(move || {
         // The program's own text first; recognition when it offers none.
-        let read = element.and_then(element_text::read);
+        let read = element.and_then(element_text::read).and_then(|lines| element_text::fit_to_image(lines, &source));
         let from_element = read.is_some();
         let lines = match read {
             Some(lines) => Ok(lines),
@@ -1135,7 +1114,7 @@ unsafe fn activate_pane(window: HWND, pin: &mut Pin, target: PaneTarget) {
             if matches!(phase, Some(Phase::Unconfigured)) {
                 open_translation_settings(window);
             } else if pin.text.as_ref().is_some_and(|text| matches!(text.status, Status::Failed)) {
-                start_recognition(window, pin);
+                start_recognition(window, pin, None);
             } else {
                 start_translation(window, pin);
             }
@@ -1399,7 +1378,8 @@ unsafe extern "system" fn pin_proc(
                 ScreenToClient(window, &mut point);
                 let view = (*pin).view(window);
                 let text = (*pin).text.as_ref().unwrap();
-                if text.selecting || text.over_text(view, point) {
+                // Shift can move even a pin filled edge to edge with text.
+                if text.selecting || (GetKeyState(i32::from(VK_SHIFT)) >= 0 && text.over_text(view, point)) {
                     return HTCLIENT as LRESULT;
                 }
             }
@@ -1597,20 +1577,6 @@ unsafe extern "system" fn pin_proc(
                         None => show_error(window, &error),
                     }
                 }
-            }
-        }
-        ELEMENT_DONE if !pin.is_null() => {
-            let lines = *Box::from_raw(lparam as *mut Option<Vec<ocr::Line>>);
-            // 提取文字 from the menu in the meantime recognizes on its own.
-            if let (Some(lines), None) = (lines, &(*pin).text) {
-                if let Ok(image) = pin_image(&*pin) {
-                    (*pin).source = Some(image);
-                }
-                let mut text = TextLayer::new();
-                text.status = Status::Ready(lines);
-                (*pin).text = Some(text);
-                (*pin).read_from_element = true;
-                invalidate(window);
             }
         }
         TRANSLATE_DONE if !pin.is_null() => {
@@ -2080,6 +2046,32 @@ mod tests {
             assert!(shown(window_of(2)) != 0);
 
             let (window, pin) = all[0];
+            assert!((*pin).text.is_none() && (*pin).source.is_none());
+            let mut center = POINT { x: GLOW + 20, y: GLOW + (*pin).room() + 15 };
+            ClientToScreen(window, &mut center);
+            let point = (center.x as u16 as LPARAM) | ((center.y as LPARAM) << 16);
+            let hit = || SendMessageW(window, WM_NCHITTEST, 0, point);
+            assert_eq!(hit(), HTCAPTION as LRESULT, "a plain pin drags anywhere");
+            let mut layer = TextLayer::new();
+            layer.status = Status::Ready(vec![ocr::Line { words: vec![ocr::Word {
+                text: "Test".into(), rect: [0.0, 0.0, 40.0, 30.0], spaced: false, carets: Vec::new(),
+            }] }]);
+            (*pin).text = Some(layer);
+            // Change only this test thread's key state.
+            use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyboardState, SetKeyboardState};
+            let mut keys = [0u8; 256];
+            assert_ne!(GetKeyboardState(keys.as_mut_ptr()), 0);
+            let mut local = keys;
+            local[VK_SHIFT as usize] = 0;
+            SetKeyboardState(local.as_ptr());
+            let select = hit();
+            local[VK_SHIFT as usize] = 0x80;
+            SetKeyboardState(local.as_ptr());
+            let drag = hit();
+            SetKeyboardState(keys.as_ptr());
+            (*pin).text = None;
+            assert_eq!(select, HTCLIENT as LRESULT, "a text pin selects on text");
+            assert_eq!(drag, HTCAPTION as LRESULT, "Shift drags even on text");
             assert!(GetWindowLongW(window, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST != 0, "pins stay above other windows");
             let copy = pin_image(&*pin).unwrap();
             assert_eq!((copy.width, copy.height), (40, 30));

@@ -56,8 +56,7 @@ pub enum Target {
     /// otherwise through the file dialog, named by the template.
     Save,
     /// Pin on screen at the capture's screen position.
-    /// Pin; the text the program offers comes along, so it can be selected.
-    Pin(RECT, Option<crate::element_text::Source>),
+    Pin(RECT),
     /// Pin, then recognize its text so it can be selected and copied; the
     /// program it came from is asked for the text first.
     TextPin(RECT, Option<crate::element_text::Source>),
@@ -70,6 +69,11 @@ pub enum Target {
 pub unsafe fn deliver(window: HWND, image: &Image, target: Target) -> Result<bool, String> {
     // A broken settings file must not stop a copy; it falls back to defaults.
     let config = OutputConfig::load().unwrap_or_default();
+    let pin = |screen, mode, element| {
+        pinned::open(image.clone(), screen, mode, element)
+            .map(|()| true)
+            .map_err(|error| error.to_string())
+    };
     let result = match target {
         Target::Copy => copy_image(window, image).map(|()| true),
         Target::Save if config.auto_save => {
@@ -85,17 +89,9 @@ pub unsafe fn deliver(window: HWND, image: &Image, target: Target) -> Result<boo
                 None => Ok(false),
             }
         }
-        Target::Pin(screen, _) | Target::TextPin(screen, _) | Target::TranslatePin(screen, _) => {
-            let (mode, element) = match target {
-                Target::TextPin(_, element) => (pinned::Mode::Text, element),
-                Target::TranslatePin(_, element) => (pinned::Mode::Translate, element),
-                Target::Pin(_, element) => (pinned::Mode::Plain, element),
-                _ => (pinned::Mode::Plain, None),
-            };
-            pinned::open(image.clone(), screen, mode, element)
-                .map(|()| true)
-                .map_err(|error| error.to_string())
-        }
+        Target::Pin(screen) => pin(screen, pinned::Mode::Plain, None),
+        Target::TextPin(screen, element) => pin(screen, pinned::Mode::Text, element),
+        Target::TranslatePin(screen, element) => pin(screen, pinned::Mode::Translate, element),
     };
     let delivered = result.map_err(|error| match target {
         Target::Copy => format!("无法复制到剪贴板。\n{error}"),

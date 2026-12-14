@@ -73,6 +73,12 @@ impl View {
     }
 }
 
+/// Keep normal spaces selectable without turning the blank area between
+/// separate columns into a text target.
+fn text_runs(line: &Line) -> impl Iterator<Item = [f32; 4]> + '_ {
+    line.words.chunk_by(|a, b| !a.column_gap(b)).map(Line::bounds_of)
+}
+
 impl TextLayer {
     pub fn new() -> Self {
         Self {
@@ -111,9 +117,8 @@ impl TextLayer {
             return true;
         }
         let (x, y) = view.to_image(point);
-        self.lines().iter().any(|line| {
-            let [left, top, right, bottom] = line.bounds();
-            let slack = (3.0 / view.zoom).max((bottom - top) * 0.25);
+        self.lines().iter().flat_map(text_runs).any(|[left, top, right, bottom]| {
+            let slack = (3.0 / view.zoom).max(((bottom - top) * 0.25).min(6.0));
             x >= left - slack && x <= right + slack && y >= top - slack && y <= bottom + slack
         })
     }
@@ -259,22 +264,23 @@ impl TextLayer {
                 let last = line.words.len() - 1;
                 let start = if index == from.0 { from } else { (index, 0, 0) };
                 let end = if index == to.0 { to } else { (index, last, length(&line.words[last])) };
-                let [_, top, _, bottom] = line.bounds();
                 let left = caret_x(&line.words[start.1], start.2, fixed);
                 let right = caret_x(&line.words[end.1], end.2, fixed);
-                if right - left < 0.5 {
-                    continue;
-                }
                 // Flush with the carets left and right, like an editor's
                 // selection, so it never reaches into the next character.
-                let [left, top, right, bottom] = view.to_client([left, top, right, bottom]);
-                graphics.fill_round([left, top - pad, right, bottom + pad], pad, argb(palette.accent, 96));
+                for [l, top, r, bottom] in text_runs(line) {
+                    let (left, right) = (left.max(l), right.min(r));
+                    if right - left >= 0.5 {
+                        let [left, top, right, bottom] = view.to_client([left, top, right, bottom]);
+                        graphics.fill_round([left, top - pad, right, bottom + pad], pad, argb(palette.accent, 96));
+                    }
+                }
             }
         } else if self.hovering {
             // A faint mark on every line shows the text can be selected.
-            for line in lines {
+            for bounds in lines.iter().flat_map(text_runs) {
                 graphics.fill_round(
-                    ui::inset(view.to_client(line.bounds()), -pad),
+                    ui::inset(view.to_client(bounds), -pad),
                     pad,
                     argb(palette.accent, 34),
                 );
@@ -395,7 +401,7 @@ enum CharClass {
 }
 
 fn class(character: char) -> CharClass {
-    if is_wide(character) {
+    if is_wide(character) && character.is_alphanumeric() {
         CharClass::Cjk
     } else if character.is_alphanumeric() || character == '_' {
         CharClass::Word
@@ -482,6 +488,14 @@ fn nearest(lines: &[Line], (x, y): (f32, f32)) -> Option<Pos> {
     let (word, _) = words.iter().enumerate().min_by(|(_, a), (_, b)| {
         distance(a.rect[0], a.rect[2], x).total_cmp(&distance(b.rect[0], b.rect[2], x))
     })?;
+    // A CJK comma or stop occupies the left part of a full-width cell.
+    // Include it once the drag passes the ink, before the empty half.
+    let target = &words[word];
+    if matches!(target.text.as_str(), "，" | "。" | "、") {
+        let left = caret_x(target, 0, false);
+        let right = caret_x(target, 1, false);
+        return Some((line, word, usize::from(x >= left + (right - left) / 3.0)));
+    }
     let fixed = monospace(lines);
     let offset = (0..=length(&words[word]))
         .min_by(|&a, &b| (caret_x(&words[word], a, fixed) - x).abs().total_cmp(&(caret_x(&words[word], b, fixed) - x).abs()))
@@ -664,6 +678,37 @@ mod tests {
         layer.select_all();
         assert!(layer.has_selection());
         assert_eq!(layer.copy_text(), "第一行\r\nSecond line here\r\n末行");
+    }
+
+    #[test]
+    fn dragging_and_double_clicking_at_a_full_width_stop() {
+        let mut text = TextLayer::new();
+        let words = "山水。".chars().enumerate().map(|(i, c)| {
+            let x = 16.0 * i as f32;
+            Word { text: c.to_string(), rect: [x, 0., x + 16., 20.], spaced: false, carets: vec![x, x + 16.] }
+        }).collect();
+        text.status = Status::Ready(vec![Line { words }]);
+        text.begin(VIEW, at(1, 8));
+        text.extend(VIEW, at(32, 8));
+        assert_eq!(text.copy_text(), "山水");
+        text.extend(VIEW, at(39, 8));
+        assert_eq!(text.copy_text(), "山水。");
+        text.clear();
+        text.select_word(VIEW, at(34, 8));
+        assert_eq!(text.copy_text(), "。");
+        text.select_word(VIEW, at(23, 8));
+        assert_eq!(text.copy_text(), "山水");
+    }
+
+    #[test]
+    fn large_gaps_in_a_row_drag_the_pin_but_word_spaces_select() {
+        let mut text = TextLayer::new();
+        let mut row = line(0.0, &["One", "Two", "Three"]);
+        row.words[2].rect = [180.0, 0.0, 210.0, 14.0];
+        text.status = Status::Ready(vec![row]);
+        assert!(text.over_text(VIEW, at(27, 7)));
+        assert!(!text.over_text(VIEW, at(95, 7)));
+        assert!(text.over_text(VIEW, at(190, 7)));
     }
 
     #[test]

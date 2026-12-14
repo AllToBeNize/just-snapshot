@@ -29,7 +29,10 @@ use windows_sys::Win32::{
     UI::WindowsAndMessaging::{EnumChildWindows, GetClassNameW, GetWindowRect, IsWindowVisible, OBJID_CLIENT},
 };
 
-use crate::ocr::{Line, Word};
+use crate::{
+    capture::Image,
+    ocr::{Line, Word},
+};
 
 /// `SNAPSHOT_ELEMENT_TRACE=1`: each step of a read goes to stderr.
 fn trace(step: impl FnOnce() -> String) {
@@ -66,6 +69,61 @@ pub fn read(source: Source) -> Option<Vec<Line>> {
         CoUninitialize();
         lines.filter(|lines| !lines.is_empty())
     }
+}
+
+/// Some providers give a whole panel as one line. Don't let it cover the
+/// real rows underneath. With no usable rows, recognize the image instead.
+pub fn fit_to_image(mut lines: Vec<Line>, image: &Image) -> Option<Vec<Line>> {
+    lines.retain_mut(|line| {
+        let [left, top, right, bottom] = line.bounds();
+        let height = bottom - top;
+        if height >= 64.0 && height >= image.height as f32 * 0.75 && right - left >= image.width as f32 * 0.75 {
+            return false;
+        }
+        if let Some(dx) = horizontal_shift(image, [left, top, right, bottom]) {
+            for word in &mut line.words {
+                word.rect[0] += dx;
+                word.rect[2] += dx;
+                for caret in &mut word.carets {
+                    *caret += dx;
+                }
+            }
+        }
+        true
+    });
+    (!lines.is_empty()).then_some(lines)
+}
+
+/// An edit control can report every caret a few pixels to one side of
+/// the glyphs. Look for vertical contrast near both ends of the line.
+/// Move only when both edges agree, allowing for glyph side bearings.
+fn horizontal_shift(image: &Image, [left, top, right, bottom]: [f32; 4]) -> Option<f32> {
+    let height = bottom - top;
+    if height < 6.0 || right - left < 2.0 * height {
+        return None;
+    }
+    let radius = (height * 0.5).ceil().min(16.0) as i32;
+    let ink = |&x: &i32| {
+        let mut low = [255u8; 3];
+        let mut high = [0u8; 3];
+        for y in top.floor() as i32..bottom.ceil() as i32 {
+            let start = (y as usize * image.width as usize + x as usize) * 4;
+            for (i, &value) in image.pixels[start..start + 3].iter().enumerate() {
+                low[i] = low[i].min(value);
+                high[i] = high[i].max(value);
+                if high[i] - low[i] >= 32 {
+                    return true;
+                }
+            }
+        }
+        false
+    };
+    let near = |x: f32| (x as i32 - radius).max(0)..(x as i32 + radius).min(image.width);
+    let from = near(left).find(ink)? as f32 - left;
+    let to = (near(right).rfind(ink)? + 1) as f32 - right;
+    let dx = ((from + to) * 0.5).round();
+    (from * to > 0.0 && (from - to).abs() <= 3.0 && dx.abs() >= 2.0
+        && dx.abs() < radius as f32 && left + dx >= 0.0 && right + dx <= image.width as f32).then_some(dx)
 }
 
 struct Reader {
@@ -324,7 +382,7 @@ impl Reader {
             && middle.0 < f64::from(screen.right)
             && middle.1 >= f64::from(screen.top)
             && middle.1 < f64::from(screen.bottom);
-        if text.is_empty() || !inside {
+        if text.is_empty() || text == "\u{fffc}" || !inside {
             return None;
         }
         self.words += 1;
@@ -348,7 +406,10 @@ impl Reader {
 /// starts (a wrapped line). Narrow letters right after a short word are not.
 fn starts_new_line(last: &Word, word: &Word) -> bool {
     let height = last.rect[3] - last.rect[1];
-    word.rect[1] >= last.rect[3] - 1.0 || word.rect[0] < last.rect[0] - height * 0.5
+    word.rect[1] >= last.rect[3] - 1.0
+        || word.rect[3] <= last.rect[1] + 1.0
+        || word.rect[0] < last.rect[0] - height * 0.5
+        || last.column_gap(word)
 }
 
 /// `word` written right after `last`: one word.
@@ -457,6 +518,46 @@ unsafe fn class_name(window: HWND) -> String {
 mod tests {
     use super::*;
 
+    fn sample_line(left: f32, top: f32, width: f32, height: f32) -> Line {
+        let word = Word {
+            text: "Sample".into(),
+            rect: [left, top, left + width, top + height],
+            carets: (0..=6).map(|i| left + width * i as f32 / 6.0).collect(),
+            spaced: false,
+        };
+        Line { words: vec![word] }
+    }
+
+    #[test]
+    fn shifted_text_moves_its_box_and_every_caret_together() {
+        let mut image = Image { width: 90, height: 26, pixels: vec![64; 90 * 26 * 4] };
+        for y in 6..20 {
+            for x in 13..73 {
+                if (x - 13) % 10 < 8 {
+                    image.pixels[(y * 90 + x) * 4] = 200;
+                }
+            }
+        }
+        let expected = sample_line(12.0, 3.0, 60.0, 20.0);
+        for left in [17.0, 7.0, 12.0] {
+            let lines = fit_to_image(vec![sample_line(left, 3.0, 60.0, 20.0)], &image).unwrap();
+            assert_eq!(lines[0], expected);
+        }
+        // A nearby graphic on just one side is not evidence for moving the line.
+        image.pixels[(10 * 90 + 7) * 4] = 240;
+        let lines = fit_to_image(vec![expected.clone()], &image).unwrap();
+        assert_eq!(lines[0], expected);
+    }
+
+    #[test]
+    fn a_page_container_is_not_a_line_of_text() {
+        let image = Image { width: 480, height: 160, pixels: vec![64; 480 * 160 * 4] };
+        let block = sample_line(0.0, 0.0, 480.0, 160.0);
+        let label = sample_line(12.0, 3.0, 60.0, 20.0);
+        assert!(fit_to_image(vec![block.clone()], &image).is_none(), "fall back to OCR");
+        assert_eq!(fit_to_image(vec![block, label.clone()], &image).unwrap(), vec![label]);
+    }
+
     #[test]
     fn narrow_letters_stay_on_their_line() {
         let word = |text: &str, left: f32, right: f32, top: f32| Word { text: text.into(), rect: [left, top, right, top + 22.0], spaced: false, carets: Vec::new() };
@@ -464,6 +565,7 @@ mod tests {
         assert!(!starts_new_line(&word("i", 30.0, 34.0, 126.0), &word("t", 34.0, 39.0, 126.0)));
         assert!(starts_new_line(&word("Will", 0.0, 30.0, 126.0), &word("it", 0.0, 9.0, 148.0)), "the next row");
         assert!(starts_new_line(&word("window", 400.0, 460.0, 126.0), &word("here", 2.0, 30.0, 127.0)), "wrapped back to the left");
+        assert!(starts_new_line(&word("left", 10.0, 40.0, 5.0), &word("right", 210.0, 250.0, 5.0)), "separate columns");
     }
 
     #[test]
@@ -481,6 +583,7 @@ mod tests {
         assert_eq!(word.rect, [20.0, 10.0, 100.0, 30.0]);
         assert!(reader.word("MAX_RETRY_COUNT", [310.0, 110.0, 400.0, 130.0], false, false).is_none());
         assert!(reader.word("", [120.0, 110.0, 200.0, 130.0], false, false).is_none());
+        assert!(reader.word("\u{fffc}", [120.0, 110.0, 200.0, 130.0], false, true).is_none());
     }
 
     impl Reader {

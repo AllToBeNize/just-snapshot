@@ -96,12 +96,11 @@ fn element_source(screen: RECT) -> Option<crate::element_text::Source> {
 
 pub(super) unsafe fn output(window: HWND, action: Action) {
     let Some((image, screen)) = composed() else { return };
-    let element = element_source(screen);
     let target = match action {
         Action::Save => output::Target::Save,
-        Action::Pin => output::Target::Pin(screen, element),
-        Action::ExtractText => output::Target::TextPin(screen, element),
-        Action::Translate => output::Target::TranslatePin(screen, element),
+        Action::Pin => output::Target::Pin(screen),
+        Action::ExtractText => output::Target::TextPin(screen, element_source(screen)),
+        Action::Translate => output::Target::TranslatePin(screen, element_source(screen)),
         _ => output::Target::Copy,
     };
     let result = image
