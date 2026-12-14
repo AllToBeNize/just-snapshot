@@ -136,10 +136,7 @@ fn parse_manifest(
             .ok_or_else(|| format!("更新信息缺少「{name}」"))
     };
     let signed = field(&outer, "signed")?;
-    // The transition manifest keeps "key" for old clients only. Never
-    // retry with the legacy identifier if the fingerprint is invalid.
-    let selector = if outer.get("fingerprint").is_some() { "fingerprint" } else { "key" };
-    verify(&field(&outer, selector)?, signed.as_bytes(), &field(&outer, "signature")?)?;
+    verify(&field(&outer, "key")?, signed.as_bytes(), &field(&outer, "signature")?)?;
     let inner: serde_json::Value =
         serde_json::from_str(&signed).map_err(|_| "更新信息内容不是有效的 JSON".to_string())?;
     let release = Release {
@@ -539,7 +536,7 @@ mod tests {
     }
 
     #[test]
-    fn transition_manifest_requires_the_fingerprint_even_with_a_legacy_key() {
+    fn only_the_key_field_can_select_the_signing_fingerprint() {
         let mut outer: serde_json::Value = serde_json::from_slice(&manifest(&inner())).unwrap();
         let fingerprint = format!("sha256:{}", "ab".repeat(32));
         let parse = |value: &serde_json::Value| {
@@ -548,11 +545,8 @@ mod tests {
             })
         };
         outer["fingerprint"] = fingerprint.clone().into();
-        assert!(parse(&outer).is_ok());
-        outer["key"] = outer["fingerprint"].take();
         assert!(parse(&outer).is_err());
-        outer["fingerprint"] = "unknown".into();
-        assert!(parse(&outer).is_err());
+        outer["key"] = fingerprint.clone().into();
         outer.as_object_mut().unwrap().remove("fingerprint");
         assert!(parse(&outer).is_ok());
     }
