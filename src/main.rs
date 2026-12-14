@@ -157,11 +157,11 @@ fn release_command(args: &[String]) -> Option<i32> {
             .map_err(|error| format!("无法读取 {}：{error}", args[3]))
             .and_then(|payload| {
                 let signed = String::from_utf8(payload).map_err(|_| "更新信息必须是 UTF-8".to_string())?;
-                let signature = release_key::sign(&args[2], signed.as_bytes())?;
-                Ok(serde_json::json!({ "signed": signed, "key": args[2], "signature": signature }).to_string())
+                let (fingerprint, signature) = release_key::sign(&args[2], signed.as_bytes())?;
+                Ok(serde_json::json!({ "signed": signed, "key": fingerprint, "signature": signature }).to_string())
             })
             .map(|manifest| (args[4].clone(), manifest)),
-        Some(command) if command.starts_with("--release-") => Err(format!("参数不对：{}", args[1..].join(" "))),
+        Some(command) if command.starts_with("--release-") => Err("发布命令参数不对".into()),
         _ => return None,
     };
     Some(match result {

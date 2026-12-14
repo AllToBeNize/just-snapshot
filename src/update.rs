@@ -136,7 +136,10 @@ fn parse_manifest(
             .ok_or_else(|| format!("更新信息缺少「{name}」"))
     };
     let signed = field(&outer, "signed")?;
-    verify(&field(&outer, "key")?, signed.as_bytes(), &field(&outer, "signature")?)?;
+    // The transition manifest keeps "key" for old clients only. Never
+    // retry with the legacy identifier if the fingerprint is invalid.
+    let selector = if outer.get("fingerprint").is_some() { "fingerprint" } else { "key" };
+    verify(&field(&outer, selector)?, signed.as_bytes(), &field(&outer, "signature")?)?;
     let inner: serde_json::Value =
         serde_json::from_str(&signed).map_err(|_| "更新信息内容不是有效的 JSON".to_string())?;
     let release = Release {
@@ -536,6 +539,25 @@ mod tests {
     }
 
     #[test]
+    fn transition_manifest_requires_the_fingerprint_even_with_a_legacy_key() {
+        let mut outer: serde_json::Value = serde_json::from_slice(&manifest(&inner())).unwrap();
+        let fingerprint = format!("sha256:{}", "ab".repeat(32));
+        let parse = |value: &serde_json::Value| {
+            parse_manifest(&serde_json::to_vec(value).unwrap(), |id, _, _| {
+                (id == fingerprint).then_some(()).ok_or("bad".to_string())
+            })
+        };
+        outer["fingerprint"] = fingerprint.clone().into();
+        assert!(parse(&outer).is_ok());
+        outer["key"] = outer["fingerprint"].take();
+        assert!(parse(&outer).is_err());
+        outer["fingerprint"] = "unknown".into();
+        assert!(parse(&outer).is_err());
+        outer.as_object_mut().unwrap().remove("fingerprint");
+        assert!(parse(&outer).is_ok());
+    }
+
+    #[test]
     fn a_signed_manifest_still_cannot_point_elsewhere() {
         let accept = |_: &str, _: &[u8], _: &str| Ok(());
         let mut elsewhere = inner();
@@ -630,12 +652,13 @@ mod tests {
     #[ignore]
     fn verify_manifest_file() {
         let path = env::var("SNAPSHOT_MANIFEST").unwrap();
-        let release = parse_manifest(&fs::read(path).unwrap(), release_key::verify).unwrap();
+        let bytes = fs::read(path).unwrap();
+        let release = parse_manifest(&bytes, release_key::verify).unwrap();
         println!("verified v{} ({} bytes, sha256 {})", release.version, release.size, release.sha256);
-        let mut tampered = fs::read(env::var("SNAPSHOT_MANIFEST").unwrap()).unwrap();
-        let at = tampered.windows(5).position(|window| window == b"0.5.0").unwrap();
-        tampered[at + 4] = b'1';
-        println!("tampered: {}", parse_manifest(&tampered, release_key::verify).unwrap_err());
+        let mut outer: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        outer["signed"] = format!("{} ", outer["signed"].as_str().unwrap()).into();
+        let tampered = serde_json::to_vec(&outer).unwrap();
+        assert!(parse_manifest(&tampered, release_key::verify).is_err());
     }
 
     /// Fetches a URL with the app's own HTTP code:

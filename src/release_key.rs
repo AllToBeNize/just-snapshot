@@ -10,17 +10,28 @@ use windows_sys::Win32::Security::Cryptography::*;
 
 use crate::{credential, digest};
 
-/// `(id, base64 BCRYPT_ECCPUBLIC_BLOB)` of every machine allowed to publish.
+/// Base64 BCRYPT_ECCPUBLIC_BLOBs. Local credential names stay on the signer.
 /// Add one with `snapshot.ps1 release-key -KeyId <id>` on that machine.
-const TRUSTED_KEYS: &[(&str, &str)] = &[(
-    "sha256:672d455356d1e4e3a9ef5d2a6f7d345c3ae8dca9048d9b9062ec527d3229536a",
+const TRUSTED_KEYS: &[&str] = &[
     "RUNTMSAAAACzZYnXsrKqwSPnb5LyMoTH3OKJGQwcWOB+FLfwhOSayXNwNYt2Zv872QDQGnYpLzUtkItdXFAYGWpTnWIM09I0",
-)];
+];
 
 const SIGNATURE_LEN: usize = 64;
 
 fn credential_name(id: &str) -> String {
     format!("release-key/{id}")
+}
+
+fn load_local(id: &str) -> Result<Option<String>, String> {
+    let stored = credential::load(&credential_name(id))?;
+    // Use an existing publisher's legacy credential in place. Check this
+    // when creating a key too, so a new default cannot shadow the old key.
+    if stored.is_none() && id.eq_ignore_ascii_case("default") {
+        if let Ok(old) = std::env::var("COMPUTERNAME") {
+            return credential::load(&credential_name(&old.to_lowercase()));
+        }
+    }
+    Ok(stored)
 }
 
 struct Key(BCRYPT_KEY_HANDLE);
@@ -126,18 +137,22 @@ fn verify_with(public: &[u8], message: &[u8], signature: &[u8]) -> bool {
     status == 0
 }
 
-/// Checks that `signature` (base64) over `message` comes from the trusted
-/// key `id`.
+/// A stable public identifier for the exact P-256 public blob in TRUSTED_KEYS.
+fn fingerprint(public: &[u8]) -> String {
+    format!("sha256:{}", digest::hex(&digest::sha256_bytes(public)))
+}
+
+/// Checks that the signature is valid for the specified trusted fingerprint.
 pub fn verify(id: &str, message: &[u8], signature: &str) -> Result<(), String> {
     verify_among(TRUSTED_KEYS, id, message, signature)
 }
 
-fn verify_among(keys: &[(&str, &str)], id: &str, message: &[u8], signature: &str) -> Result<(), String> {
-    let (_, public) = keys
+fn verify_among(keys: &[&str], id: &str, message: &[u8], signature: &str) -> Result<(), String> {
+    let public = keys
         .iter()
-        .find(|(known, _)| *known == id)
-        .ok_or_else(|| format!("更新信息的签名来自不认识的密钥「{id}」"))?;
-    let public = base64_decode(public).ok_or("内置的公钥格式不对")?;
+        .filter_map(|key| base64_decode(key))
+        .find(|key| fingerprint(key) == id)
+        .ok_or("更新信息的签名来自不认识的密钥")?;
     let signature = base64_decode(signature).ok_or("更新信息的签名格式不对")?;
     if verify_with(&public, message, &signature) {
         Ok(())
@@ -150,8 +165,8 @@ fn verify_among(keys: &[(&str, &str)], id: &str, message: &[u8], signature: &str
 /// Credential Manager and returns the public half (base64) for
 /// `TRUSTED_KEYS`. Refuses to replace an existing key.
 pub fn create(id: &str) -> Result<String, String> {
-    if credential::load(&credential_name(id))?.is_some() {
-        return Err(format!("这台电脑已经有名为「{id}」的发布密钥，没有覆盖"));
+    if load_local(id)?.is_some() {
+        return Err("这台电脑上已存在指定的发布密钥，没有覆盖".into());
     }
     let (mut private, public) = generate_pair()?;
     let saved = credential::save(&credential_name(id), &base64_encode(&private));
@@ -160,22 +175,24 @@ pub fn create(id: &str) -> Result<String, String> {
     Ok(base64_encode(&public))
 }
 
-/// Signs `message` with this machine's key `id`; returns base64.
-pub fn sign(id: &str, message: &[u8]) -> Result<String, String> {
-    let stored = credential::load(&credential_name(id))?
-        .ok_or_else(|| format!("这台电脑上没有名为「{id}」的发布密钥"))?;
+/// A local name selects a credential. Only the fingerprint of the public
+/// key that verifies the signature can go into the update manifest.
+pub fn sign(id: &str, message: &[u8]) -> Result<(String, String), String> {
+    let stored = load_local(id)?.ok_or("这台电脑上没有指定的发布密钥")?;
     let mut private = base64_decode(&stored).ok_or("保存的发布密钥格式不对")?;
     let signature = sign_with(&private, message);
     private.fill(0);
     let signature = signature?;
-    // Never publish a signature the app would not accept.
-    let public = TRUSTED_KEYS
+    identify(TRUSTED_KEYS, message, &signature)
+}
+
+fn identify(keys: &[&str], message: &[u8], signature: &[u8]) -> Result<(String, String), String> {
+    let public = keys
         .iter()
-        .find(|(known, _)| *known == id)
-        .ok_or_else(|| format!("密钥「{id}」还不在程序内置的可信公钥里，用它签名的更新不会被接受"))?;
-    let encoded = base64_encode(&signature);
-    verify_among(&[*public], id, message, &encoded)?;
-    Ok(encoded)
+        .filter_map(|key| base64_decode(key))
+        .find(|key| verify_with(key, message, signature))
+        .ok_or("发布密钥与内置的可信公钥不匹配，无法发布更新")?;
+    Ok((fingerprint(&public), base64_encode(signature)))
 }
 
 const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -234,14 +251,17 @@ mod tests {
     fn only_a_trusted_key_and_an_untouched_message_verify() {
         let (private, public) = generate_pair().unwrap();
         let (_, stranger) = generate_pair().unwrap();
-        let public = base64_encode(&public);
-        let stranger = base64_encode(&stranger);
-        let keys = [("pc", public.as_str()), ("old", stranger.as_str())];
+        let keys = [base64_encode(&stranger), base64_encode(&public)];
+        let keys = keys.each_ref().map(String::as_str);
         let message = br#"{"version":"9.9.9"}"#;
-        let signature = base64_encode(&sign_with(&private, message).unwrap());
-        assert!(verify_among(&keys, "pc", message, &signature).is_ok());
-        assert!(verify_among(&keys, "pc", br#"{"version":"9.9.8"}"#, &signature).is_err());
-        assert!(verify_among(&keys, "old", message, &signature).is_err());
+        let raw = sign_with(&private, message).unwrap();
+        let (id, signature) = identify(&keys, message, &raw).unwrap();
+        assert_eq!(id, fingerprint(&public));
+        assert_eq!(id.len(), "sha256:".len() + 64);
+        assert!(identify(&keys[..1], message, &raw).is_err());
+        assert!(verify_among(&keys, &id, message, &signature).is_ok());
+        assert!(verify_among(&keys, &id, br#"{"version":"9.9.8"}"#, &signature).is_err());
+        assert!(verify_among(&keys, &fingerprint(&stranger), message, &signature).is_err());
         assert!(verify_among(&keys, "nobody", message, &signature).is_err());
     }
 }

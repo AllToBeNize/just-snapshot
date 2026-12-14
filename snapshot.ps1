@@ -4,8 +4,8 @@ param(
     [ValidateSet('help', 'build', 'test', 'package', 'release', 'release-key')]
     [string]$Command = 'help',
     [string]$Tag,
-    # The release key on this machine; one per publishing machine.
-    [string]$KeyId = $env:COMPUTERNAME.ToLowerInvariant()
+    # Local credential selector only. The manifest uses the public key fingerprint.
+    [string]$KeyId = 'default'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -28,7 +28,7 @@ function Invoke-App {
     Remove-Item -LiteralPath $errorFile -ErrorAction SilentlyContinue
     $exe = Join-Path $projectRoot "target\$target\release\just-snapshot.exe"
     $quoted = $Arguments | ForEach-Object { '"' + $_ + '"' }
-    $process = Start-Process -FilePath $exe -ArgumentList $quoted -Wait -PassThru
+    $process = Start-Process -FilePath $exe -ArgumentList $quoted -WindowStyle Hidden -Wait -PassThru
     if ($process.ExitCode -ne 0) {
         $reason = if (Test-Path -LiteralPath $errorFile) { Get-Content -LiteralPath $errorFile -Raw -Encoding UTF8 } else { "exit $($process.ExitCode)" }
         Remove-Item -LiteralPath $errorFile -ErrorAction SilentlyContinue
@@ -174,8 +174,9 @@ just-snapshot build CLI (Windows x64)
   .\snapshot.ps1 release-key [-KeyId <id>]
                           Create this machine's release key (once per machine)
 Release requires gh auth login, a clean checkout, an origin tag at HEAD, the
-notes for the version in RELEASE_NOTES.md and this machine's release key
-(default id: the computer name) among TRUSTED_KEYS in src/release_key.rs.
+notes for the version in RELEASE_NOTES.md and this machine's public key
+among TRUSTED_KEYS in src/release_key.rs. KeyId selects a local credential
+(default: default). Only the public key's SHA-256 fingerprint identifies it online.
 The tag must match the version in Cargo.toml. Publish the draft on GitHub.
 Run release and release-key in your desktop session: the key lives in the
 Windows Credential Manager, which remote sessions cannot reach.
@@ -194,15 +195,14 @@ try {
     if ($Command -eq 'release-key') {
         Initialize-BuildTools
         Invoke-Checked cargo @('build', '--release', '--locked', '--target', $target, '--target-dir', 'target')
-        $publicFile = Join-Path ([IO.Path]::GetTempPath()) "just-snapshot-release-key-$KeyId.txt"
+        $publicFile = Join-Path ([IO.Path]::GetTempPath()) ("just-snapshot-release-key-" + [guid]::NewGuid() + ".txt")
         Invoke-App @('--release-key-new', $KeyId, $publicFile)
         $public = (Get-Content -LiteralPath $publicFile -Raw).Trim()
         Remove-Item -LiteralPath $publicFile
-        Write-Host "Created release key '$KeyId'; the private key is in the Windows Credential Manager"
-        Write-Host "(just-snapshot/release-key/$KeyId) and never leaves this machine."
+        Write-Host 'Created release key. The private key stays in Windows Credential Manager.'
         Write-Host 'Add this line to TRUSTED_KEYS in src/release_key.rs and ship it in a release'
         Write-Host 'signed by an already trusted machine:'
-        Write-Host "    (`"$KeyId`", `"$public`"),"
+        Write-Host "    `"$public`","
         exit 0
     }
     if ($Command -eq 'release') {
@@ -278,7 +278,7 @@ try {
             [IO.File]::WriteAllText($notesFile, $notes, [Text.UTF8Encoding]::new($false))
             Invoke-App @('--release-sign', $KeyId, $payloadFile, $latest)
             Remove-Item -LiteralPath $payloadFile
-            Write-Host "Signed:  $latest (key $KeyId)"
+            Write-Host "Signed:  $latest"
             Invoke-Checked gh @('release', 'create', $Tag, $setup, "$setup.sha256", $zip, $checksum, $exe, $latest, '--verify-tag', '--draft', '--title', "just-snapshot $Tag", '--notes-file', $notesFile)
         }
     }
